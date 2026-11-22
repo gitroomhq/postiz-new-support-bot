@@ -12,7 +12,7 @@ export type DetachOutcome = "detached" | "skipped" | "unsupported";
 // Cleanup for Intercom's NATIVE "detect customers in forwarded emails".
 //
 // When a full-seat teammate (or any address the native feature covers) forwards
-// a customer email in, Intercom attaches the real sender to the conversation —
+// a customer email in, Intercom attaches the real sender to the conversation,
 // which is the half that works. What it does NOT do is remove the forwarder, so
 // the thread is left with two participants and every reply also emails the
 // person who forwarded it. This detaches the forwarder afterwards.
@@ -52,7 +52,7 @@ export class ForwarderDetacher {
   }
 
   // Best-effort by construction: never throws. A detach failure must not fail
-  // the webhook or sweep that noticed it — the next pass tries again.
+  // the webhook or sweep that noticed it: the next pass tries again.
   async maybeDetach(conversationId: string): Promise<DetachOutcome> {
     if (!this.enabled()) return "skipped";
     const adminId = this.settingsStore.intercomAdminId() ?? this.settingsStore.intercomAuthorAdminId();
@@ -83,7 +83,7 @@ export class ForwarderDetacher {
 
     // The guard that matters: removing every forwarder must still leave a real
     // customer on the thread. A conversation whose ONLY participants are
-    // forwarders is an internal thread, not a converted forward — emptying it
+    // forwarders is an internal thread, not a converted forward; emptying it
     // would orphan the conversation and lose the reply-to address.
     if (keep.length === 0) {
       dtLog.info("fwddetach.skip", {
@@ -97,8 +97,8 @@ export class ForwarderDetacher {
     for (const f of forwarders) {
       const outcome = await this.client.removeConversationParticipant(conversationId, f.id, adminId);
       if (outcome === "unsupported") {
-        // The workspace's API version has no participant endpoint. Stop asking
-        // — and say so out loud rather than silently doing nothing forever.
+        // The workspace's API version has no participant endpoint. Stop asking,
+        // and say so out loud rather than silently doing nothing forever.
         this.unsupported = true;
         dtLog.warn("fwddetach.unsupported", {
           "intercom.conversation_id": conversationId,

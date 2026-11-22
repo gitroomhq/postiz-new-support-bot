@@ -1,6 +1,6 @@
 import { escapeHtmlText } from "./IntercomEventExecutor";
 
-// Pure parsing/formatting for the forwarded-email converter — no I/O so every
+// Pure parsing/formatting for the forwarded-email converter, no I/O, so every
 // Gmail format edge case is unit-testable. Input is the conversation source
 // fetched with display_as=plaintext, so no HTML stripping happens here.
 
@@ -15,7 +15,7 @@ export type ForwardParse =
   | { ok: false; reason: string };
 
 // Gmail EN emits "Fwd:"; "Fw:" covers Outlook-style forwards arriving the same
-// way. Localized prefixes are out of scope — the canvas manual path covers them.
+// way. Localized prefixes are out of scope; the canvas manual path covers them.
 const SUBJECT_PREFIX = /^\s*(?:fwd|fw)\s*:/i;
 
 // Gmail EN plaintext marker. Dash counts vary across client versions.
@@ -23,7 +23,7 @@ const FORWARD_MARKER = /-{2,}\s*Forwarded message\s*-{2,}/i;
 
 const HEADER_LINE = /^\s*(from|date|subject|to|cc|reply-to)\s*:\s*(.*)$/i;
 
-// Light shape check, deliberately loose — Intercom is the real validator.
+// Light shape check, deliberately loose: Intercom is the real validator.
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function isLikelyEmail(value: string): boolean {
@@ -55,7 +55,7 @@ function parseFromValue(value: string): { email: string; name: string | null } |
 
 // Extracts the ORIGINAL sender + message from a forwarded email's plaintext.
 // Strategy: find the first forward marker (nested double-forwards resolve to
-// the outermost block — same behavior as Intercom's native detection), else
+// the outermost block, same behavior as Intercom's native detection), else
 // fall back to the first From: header line; then consume the contiguous header
 // block and treat everything after it as the original message. The subject
 // gate is skippable for the manual canvas path (operators repair forwards

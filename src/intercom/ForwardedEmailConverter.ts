@@ -20,7 +20,7 @@ type PayloadSource = { subject?: string | null; author?: { type?: string; email?
 // teammates and listed extra addresses (the native feature only runs for
 // full-seat admins): recreate the conversation authored as the original
 // sender, close the misattributed one. Fully automatic on the
-// conversation.user.created webhook — there is deliberately no manual surface
+// conversation.user.created webhook: there is deliberately no manual surface
 // (a canvas repair card existed briefly and was cut as unused); a forward the
 // parser misses stays attributed to the forwarder, exactly like before this
 // feature.
@@ -36,7 +36,7 @@ export class ForwardedEmailConverter {
   ) {}
 
   // Auto gate for the inbound webhook. Returns "converted" when the handler
-  // must skip the creation balancer + SLA for this (now closed) original —
+  // must skip the creation balancer + SLA for this (now closed) original,
   // including on retried deliveries of an already-converted conversation.
   // Throws on transient failures so the inbound activity retries; the ledger
   // check makes those retries idempotent.
@@ -49,7 +49,7 @@ export class ForwardedEmailConverter {
     if (await this.store.getByOriginalConversationId(conversationId)) return "converted";
     if (await this.store.getByNewConversationId(conversationId)) return "skipped";
 
-    // Cheap pre-filter on the delivery-time payload — skips the conversation
+    // Cheap pre-filter on the delivery-time payload: skips the conversation
     // GET for the overwhelmingly common case (a normal customer email).
     if (payloadSource) {
       const subject = payloadSource.subject;
@@ -60,7 +60,7 @@ export class ForwardedEmailConverter {
 
     const src = await this.client.getConversationSource(conversationId);
     if (!src.open) return "skipped";
-    if (src.hasAgentPart) return "skipped"; // an agent already engaged — repair manually if needed
+    if (src.hasAgentPart) return "skipped"; // an agent already engaged; repair manually if needed
     if (!src.authorEmail || !(await this.isForwarderEmail(src.authorEmail))) return "skipped";
     const parsed = parseForwardedEmail(src.subject, src.bodyPlain);
     if (!parsed.ok) {
@@ -72,7 +72,7 @@ export class ForwardedEmailConverter {
     }
     if (parsed.email === src.authorEmail) return "skipped";
     if (await this.isProtectedTargetEmail(parsed.email)) {
-      // Forward of an internal thread — a conversation authored as a teammate
+      // Forward of an internal thread: a conversation authored as a teammate
       // (or listed forwarder) contact record would be wrong in every direction.
       cvLog.info("fwdconvert.auto_skip", {
         "intercom.conversation_id": conversationId,
@@ -92,7 +92,7 @@ export class ForwardedEmailConverter {
 
   // The conversion core. Caller supplies the target identity; this method owns
   // contact find-or-create, the recreated conversation, the ledger commit, and
-  // the best-effort decorations (which never throw once the ledger row exists —
+  // the best-effort decorations (which never throw once the ledger row exists:
   // a retry would duplicate the conversation, not repair the decoration).
   private async convert(
     originalConversationId: string,
@@ -124,7 +124,7 @@ export class ForwardedEmailConverter {
 
     const body = buildForwardConversationBody(input.subject, input.bodyText);
     const newConversationId = await this.client.createConversation(match.id, body, undefined, fromType);
-    // Commit point — create-then-insert, same tradeoff as the Sentry importer:
+    // Commit point: create-then-insert, same tradeoff as the Sentry importer:
     // a crash inside this window duplicates ONE visible conversation instead of
     // silently losing the forward.
     await this.store.insertConverted({
@@ -141,7 +141,7 @@ export class ForwardedEmailConverter {
       attachmentsCount: src.attachments.length,
     });
 
-    // Decorations — each best-effort; the conversion already committed.
+    // Decorations, each best-effort; the conversion already committed.
     if (src.teamAssigneeId) {
       // Keep Intercom's email routing decision: without a team the creation
       // balancer skips the recreation AND the stray sweep ignores it.
@@ -198,7 +198,7 @@ export class ForwardedEmailConverter {
   }
 
   // Attachment re-upload onto the recreation. Contact-authored for user-role
-  // contacts; lead-role contacts get an admin NOTE instead — replyAsContact
+  // contacts; lead-role contacts get an admin NOTE instead: replyAsContact
   // rejects lead ids, and an admin COMMENT would email the customer their own
   // files back, stamp first_admin_reply_at (satisfying the SLA first-reply
   // clock unearned), and flip the idle sweeper into agent-spoke-last.
@@ -232,7 +232,7 @@ export class ForwardedEmailConverter {
       } catch (e) {
         allPosted = false;
         this.warnDecoration("attachment re-upload", newConversationId, e);
-        // Degrade to a link list — the signed URLs still open for teammates
+        // Degrade to a link list: the signed URLs still open for teammates
         // while they remain valid, and the original conversation keeps them.
         try {
           const items = chunk
@@ -241,7 +241,7 @@ export class ForwardedEmailConverter {
           await this.client.replyAsAdmin(newConversationId, {
             adminId,
             note: true,
-            body: `<p><b>Attachments could not be re-uploaded</b> — links from the original (conversation ${escapeHtmlText(originalConversationId)}):</p>${items}`,
+            body: `<p><b>Attachments could not be re-uploaded</b>: links from the original (conversation ${escapeHtmlText(originalConversationId)}):</p>${items}`,
           });
         } catch (e2) {
           this.warnDecoration("attachment link note", newConversationId, e2);

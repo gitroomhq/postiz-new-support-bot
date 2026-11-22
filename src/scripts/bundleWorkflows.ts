@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { bundleWorkflowCode } from "@temporalio/worker";
 
 // Build-time workflow bundling (runs as the last `pnpm build` step, against
-// the COMPILED dist/ output — webpack never needs a TS loader). Produces
+// the COMPILED dist/ output; webpack never needs a TS loader). Produces
 // dist/temporal/workflow-bundle.js, which the worker loads directly; ts-node
 // dev falls back to runtime bundling from workflowsPath.
 //
@@ -46,7 +46,7 @@ async function main(): Promise<void> {
   fs.writeFileSync(outPath, code);
   process.stdout.write(`workflow bundle written: ${path.relative(process.cwd(), outPath)} (${(code.length / 1024).toFixed(0)} KiB)\n`);
 
-  // Stamp the worker build id at BUILD time — buildId.ts reads this file as
+  // Stamp the worker build id at BUILD time: buildId.ts reads this file as
   // its FIRST choice (it describes the artifacts actually running, where
   // runtime git can misreport a checkout newer than the last build). Prefer
   // the git SHA; on a .git-less build machine (the deploy has no env access

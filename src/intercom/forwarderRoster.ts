@@ -12,7 +12,7 @@ const ADMINS_TTL_MS = 5 * 60 * 1000;
 // ONE definition, shared by the two halves of the forwarded-email feature:
 //   - ForwardedEmailConverter recreates the conversation for the original
 //     sender when OUR bot has to do the conversion (lite seats, listed
-//     addresses — Intercom's native detection skips those).
+//     addresses: Intercom's native detection skips those).
 //   - ForwarderDetacher cleans up after Intercom's NATIVE detection, which
 //     attaches the real customer but leaves the forwarder attached as well.
 // A second copy of this predicate would let the two disagree about who a
@@ -34,7 +34,7 @@ export class ForwarderRoster {
   }
 
   // Forwarder set = lite-seat teammates (dynamic) ∪ the configured extra
-  // addresses (personal mailboxes etc.). Listed entries check first — no
+  // addresses (personal mailboxes etc.). Listed entries check first, no
   // roster fetch needed when they match.
   async isForwarderEmail(email: string): Promise<boolean> {
     const normalized = email.trim().toLowerCase();

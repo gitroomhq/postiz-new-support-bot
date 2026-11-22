@@ -8,7 +8,7 @@ import { conflictingContactId } from "./IntercomEventExecutor";
 // submitter stopped the entire feedback import for thirteen days.
 //
 // Ladder:
-//   1. search by email — prefer a user-role record, reuse a lead as-is
+//   1. search by email: prefer a user-role record, reuse a lead as-is
 //   2. create
 //   3. on a create conflict, resolve the record Intercom names in the error:
 //      unarchive it when archived, reuse it when live
@@ -79,7 +79,7 @@ export async function ensureEmailContact(
     }
 
     // A plain create race. Any record matching the email will do by this
-    // point — a roleless one still authors the conversation.
+    // point: a roleless one still authors the conversation.
     const retry = await client.searchContactsByEmail(input.email);
     const raced = pick(retry) ?? retry[0] ?? null;
     if (raced) return raced;
