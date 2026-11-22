@@ -38,6 +38,9 @@ export interface QueueConversation {
   excerpt: string;
   customerName: string | null;
   customerEmail: string | null;
+  // Our own support mailbox authored it (a Gmail forward repaired in place):
+  // the customer is this attached contact, which QueueData reads by id.
+  customerContactId?: string | null;
   sourceAuthorType: string | null;
   teamId: string | null;
   adminAssigneeId: string | null;
@@ -98,6 +101,10 @@ const FIN_HANDOFF_STATES = new Set(["escalated", "procedure_handoff", "routed_to
 const SLA_VALUES = new Set<QueueSla>(["ok", "at_risk", "breached"]);
 const SLA_STATUS_ATTRIBUTE = "SLA Status";
 const SLA_TARGET_ATTRIBUTE = "SLA Target";
+
+// Mailboxes of our own that forward customer email into Intercom. A
+// conversation one of them authored belongs to the contact attached to it.
+const OWN_MAILBOXES = new Set(["support@postiz.com"]);
 
 // ---- parsing (hostile-shaped input: every field is checked) ----
 
@@ -228,11 +235,20 @@ export function parseConversation(raw: unknown): QueueConversation | null {
   const titleRaw = str(o.title);
   const ticketAttrs = obj(ticket?.custom_attributes);
   const ticketTitle = str(obj(ticketAttrs?.["_default_title_"])?.value);
-  const title = clip(plainText(titleRaw) || subject || plainText(ticketTitle) || clip(body, 80) || `Conversation ${id}`, 140);
+  // A ticket's own title first: a rename only changes the ticket attribute,
+  // the conversation's title keeps the old text.
+  const title = clip(plainText(ticketTitle) || plainText(titleRaw) || subject || clip(body, 80) || `Conversation ${id}`, 140);
 
   const slaRaw = str(custom[SLA_STATUS_ATTRIBUTE]);
   const authorType = str(author?.type);
   const contactAuthored = authorType != null && CONTACT_TYPES.has(authorType);
+  const authorEmail = str(author?.email)?.toLowerCase() ?? null;
+  const authorId = idOf(author?.id);
+  const attachedIds = (Array.isArray(obj(o.contacts)?.contacts) ? (obj(o.contacts)!.contacts as unknown[]) : [])
+    .map((c) => idOf(obj(c)?.id))
+    .filter((id): id is string => id != null);
+  const customerContactId =
+    contactAuthored && authorEmail != null && OWN_MAILBOXES.has(authorEmail) ? (attachedIds.find((id) => id !== authorId) ?? null) : null;
 
   return {
     id,
@@ -246,6 +262,7 @@ export function parseConversation(raw: unknown): QueueConversation | null {
     excerpt: clip(body, 180),
     customerName: contactAuthored ? str(author?.name) : null,
     customerEmail: contactAuthored ? str(author?.email) : null,
+    ...(customerContactId ? { customerContactId } : {}),
     sourceAuthorType: authorType,
     teamId: assigneeId(o.team_assignee_id),
     adminAssigneeId: assigneeId(o.admin_assignee_id),

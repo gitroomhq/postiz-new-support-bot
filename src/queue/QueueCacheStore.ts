@@ -119,6 +119,7 @@ function restoreConversation(v: unknown): QueueConversation | null {
     excerpt: o.excerpt,
     customerName,
     customerEmail,
+    ...(typeof o.customerContactId === "string" && o.customerContactId ? { customerContactId: o.customerContactId } : {}),
     sourceAuthorType,
     teamId,
     adminAssigneeId,

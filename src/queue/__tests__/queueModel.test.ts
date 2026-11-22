@@ -94,6 +94,21 @@ test("parseConversation reads Fin's handoff and the inline ticket number", () =>
   assert.equal(c.ticketInline?.number, "146041426");
 });
 
+test("parseConversation takes a renamed ticket's title over the conversation's stale one", () => {
+  const c = conv({ title: "Fwd: Help", ticket: { type: "ticket", id: "T1", custom_attributes: { _default_title_: { value: "Help", type: "string" } } } });
+  assert.equal(c.title, "Help");
+  assert.equal(conv({ title: "Plain conversation" }).title, "Plain conversation");
+});
+
+test("parseConversation points a conversation our own mailbox authored at its attached contact", () => {
+  const own = { subject: "<p>Fwd: Help</p>", body: "x", author: { type: "lead", id: "s1", name: "support@postiz.com", email: "Support@Postiz.com" } };
+  const c = conv({ source: own, contacts: { contacts: [{ type: "contact", id: "s1" }, { type: "contact", id: "real" }] } });
+  assert.equal(c.customerContactId, "real");
+  assert.equal(c.customerEmail, "Support@Postiz.com", "the author until the contact is read");
+  assert.equal(conv({ source: own, contacts: { contacts: [{ type: "contact", id: "s1" }] } }).customerContactId, undefined);
+  assert.equal(conv({ contacts: { contacts: [{ type: "contact", id: "other" }] } }).customerContactId, undefined);
+});
+
 test("parseConversation treats 0 assignees as nobody and rejects junk", () => {
   const c = conv({ admin_assignee_id: 0, team_assignee_id: "0" });
   assert.equal(c.adminAssigneeId, null);

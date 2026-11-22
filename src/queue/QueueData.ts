@@ -35,6 +35,7 @@ export interface QueueSource {
   getConversationRaw(conversationId: string): Promise<unknown | null>;
   getTicketRaw(ticketId: string): Promise<unknown | null>;
   getConversationTranscript(conversationId: string): Promise<Array<{ author: string; at: Date | null; text: string }>>;
+  getContactIdentity(contactId: string): Promise<{ name: string | null; email: string | null } | null>;
   listAdmins(): Promise<IntercomAdmin[]>;
   listTeams(): Promise<Array<{ id: string; name: string }>>;
   getMe(): Promise<{ appIdCode?: string | null }>;
@@ -146,6 +147,9 @@ const ADMINS_TTL_MS = 60_000;
 const TEAMS_TTL_MS = 5 * 60_000;
 const WORKSPACE_TTL_MS = 60 * 60_000;
 const MESSAGE_TTL_MS = 5 * 60_000;
+const IDENTITY_TTL_MS = 60 * 60_000;
+const IDENTITY_RETRY_MS = 5 * 60_000; // after a failed contact read
+const IDENTITY_BUDGET = 50; // contact reads per round
 export const RESERVATION_MS = 10 * 60_000;
 const FIN_NAME_RE = /^(operator|fin)(\s|$)/i;
 
@@ -198,6 +202,9 @@ export class QueueData {
   private partsCache = new Map<string, { updatedAt: number; parts: IntercomWebhookPart[] }>();
   private messageCache = new Map<string, { updatedAt: number; at: number; text: string | null }>();
   private admins: { at: number; list: IntercomAdmin[] } | null = null;
+  // The attached contact of conversations our own mailbox authored, by id.
+  private identities = new Map<string, { at: number; ok: boolean; name: string | null; email: string | null }>();
+  private identityLoad: Promise<void> | null = null;
   private teams: { at: number; list: Array<{ id: string; name: string }> } | null = null;
   private workspace: { at: number; idCode: string | null } | null = null;
   // Randomizer: each teammate's current pick per scope, and the reservation it
@@ -292,7 +299,7 @@ export class QueueData {
   // Resolves once no read, webhook re-read or derive is running (tests).
   async idle(): Promise<void> {
     for (;;) {
-      const busy = this.syncing ?? this.patching ?? this.deriving;
+      const busy = this.syncing ?? this.patching ?? this.deriving ?? this.identityLoad;
       if (!busy) return;
       await busy;
     }
@@ -696,12 +703,13 @@ export class QueueData {
     const tickets = new Map<string, QueueTicketInfo>();
     for (const [id, t] of this.tickets) tickets.set(id, t.ticket);
     const opts = this.classifyOptions(directory);
+    this.refreshIdentities();
     const candidates: Candidate[] = [];
     let scanned = 0;
     for (const conv of this.convs.values()) {
       if (conv.state === "closed") continue;
       scanned++;
-      const item = classify(conv, resolveTicket(conv, tickets), opts);
+      const item = classify(this.withIdentity(conv), resolveTicket(conv, tickets), opts);
       if (item) candidates.push({ item, lastContactStat: conv.lastContactReplyAt ?? item.lastContactAt, finHandedOff: conv.finHandedOff });
     }
 
@@ -733,6 +741,48 @@ export class QueueData {
       error: this.syncError,
       restored: this.restored,
     });
+  }
+
+  // Reads the attached contacts the list needs, in the background, and builds
+  // the list again when one arrived. Until then the author stays shown.
+  private refreshIdentities(): void {
+    if (this.identityLoad) return;
+    const now = this.now();
+    const live = new Set<string>();
+    const due: string[] = [];
+    for (const c of this.convs.values()) {
+      if (c.state === "closed" || !c.customerContactId || live.has(c.customerContactId)) continue;
+      live.add(c.customerContactId);
+      const hit = this.identities.get(c.customerContactId);
+      if (!hit || now - hit.at > (hit.ok ? IDENTITY_TTL_MS : IDENTITY_RETRY_MS)) due.push(c.customerContactId);
+    }
+    for (const id of this.identities.keys()) if (!live.has(id)) this.identities.delete(id);
+    if (due.length === 0) return;
+    const todo = due.slice(0, IDENTITY_BUDGET);
+    let found = 0;
+    const worker = async () => {
+      for (let id = todo.shift(); id; id = todo.shift()) {
+        try {
+          const who = await this.source.getContactIdentity(id);
+          this.identities.set(id, { at: now, ok: true, name: who?.name ?? null, email: who?.email ?? null });
+          if (who?.name || who?.email) found++;
+        } catch {
+          this.identities.set(id, { at: now, ok: false, name: null, email: null });
+        }
+      }
+    };
+    this.identityLoad = Promise.all(Array.from({ length: PARTS_CONCURRENCY }, () => worker()))
+      .then(() => undefined)
+      .finally(() => {
+        this.identityLoad = null;
+        if (found > 0) void this.derive();
+      });
+  }
+
+  private withIdentity(conv: QueueConversation): QueueConversation {
+    const who = conv.customerContactId ? this.identities.get(conv.customerContactId) : undefined;
+    if (!who || (!who.name && !who.email)) return conv;
+    return { ...conv, customerName: who.name, customerEmail: who.email };
   }
 
   // Hides what was marked resolved; only a restore brings it back.

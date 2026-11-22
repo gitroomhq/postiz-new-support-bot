@@ -37,8 +37,9 @@ function rawConv(id: string, over: Record<string, unknown> = {}): Record<string,
 }
 
 interface FakeSource extends QueueSource {
-  calls: { conv: number; tickets: number; catchUp: number; ranges: string[]; get: string[]; ticketGet: string[]; transcript: string[] };
+  calls: { conv: number; tickets: number; catchUp: number; ranges: string[]; get: string[]; ticketGet: string[]; transcript: string[]; contact: string[] };
   conversations: Array<Record<string, unknown>>;
+  contacts: Map<string, { name: string | null; email: string | null }>;
   tickets: Array<Record<string, unknown>>;
   parts: Map<string, IntercomWebhookPart[]>;
   fail: boolean;
@@ -64,8 +65,9 @@ function fakeSource(conversations: Array<Record<string, unknown>> = [], tickets:
     { id: "800", name: "Operator", hasInboxSeat: true },
   ];
   const src: FakeSource = {
-    calls: { conv: 0, tickets: 0, catchUp: 0, ranges: [], get: [], ticketGet: [], transcript: [] },
+    calls: { conv: 0, tickets: 0, catchUp: 0, ranges: [], get: [], ticketGet: [], transcript: [], contact: [] },
     conversations,
+    contacts: new Map(),
     tickets,
     parts: new Map(),
     fail: false,
@@ -105,6 +107,11 @@ function fakeSource(conversations: Array<Record<string, unknown>> = [], tickets:
         { author: "agent Ada", at: null, text: "an answer" },
         { author: "customer", at: null, text: `latest from ${id}` },
       ];
+    },
+    async getContactIdentity(id) {
+      src.calls.contact.push(id);
+      if (src.fail) throw new Error("down");
+      return src.contacts.get(id) ?? null;
     },
     async listAdmins() {
       return admins;
@@ -854,4 +861,60 @@ test("an SLA breach badge names the clock the enforcer found breached", async ()
   assert.equal(slaBadge("2"), "Resolution SLA breached");
   // Nothing known yet (just after a restart): the plain badge.
   assert.equal(slaBadge("3"), "SLA breached");
+});
+
+// A Gmail forward repaired in place: our own mailbox is the author, the
+// customer is the contact attached afterwards.
+function forwardedConv(id: string, attached: string[]): Record<string, unknown> {
+  return rawConv(id, {
+    source: { subject: `Fwd: ${id}`, body: "Body", author: { type: "lead", id: "support-lead", name: "support@postiz.com", email: "support@postiz.com" } },
+    contacts: { contacts: attached.map((c) => ({ type: "contact", id: c })) },
+  });
+}
+
+test("a conversation our own mailbox authored names the attached contact, once it is read", async () => {
+  const src = fakeSource([forwardedConv("1", ["real"]), forwardedConv("2", ["support-lead"]), rawConv("3")]);
+  src.contacts.set("real", { name: "Alan Vojtech", email: "alan@example.com" });
+  const data = new QueueData(src, settings(), () => NOW);
+  await data.snapshot();
+  await data.idle();
+  const snap = await data.snapshot();
+  const byId = new Map(snap.items.map((i) => [i.id, i]));
+  assert.equal(byId.get("1")?.customerName, "Alan Vojtech");
+  assert.equal(byId.get("1")?.customerEmail, "alan@example.com");
+  assert.equal(byId.get("2")?.customerEmail, "support@postiz.com", "nobody else attached: the author stays");
+  assert.equal(byId.get("3")?.customerName, "Customer 3");
+  assert.deepEqual(src.calls.contact, ["real"]);
+
+  await data.snapshot();
+  await data.idle();
+  assert.deepEqual(src.calls.contact, ["real"], "read once, not on every build");
+});
+
+test("a failed contact read keeps the author and is not retried on every build", async () => {
+  let now = NOW;
+  const src = fakeSource([forwardedConv("1", ["real"])]);
+  src.fail = false;
+  src.getContactIdentity = async (id) => {
+    src.calls.contact.push(id);
+    throw new Error("down");
+  };
+  const data = new QueueData(src, settings(), () => now);
+  await data.snapshot();
+  await data.idle();
+  assert.equal((await data.snapshot()).items[0]?.customerEmail, "support@postiz.com");
+  data.requestRefresh();
+  await data.idle();
+  assert.equal(src.calls.contact.length, 1);
+  now += 6 * 60_000;
+  data.requestRefresh();
+  await data.idle();
+  assert.equal(src.calls.contact.length, 2, "tried again after five minutes");
+});
+
+test("the saved list keeps the attached contact id", () => {
+  const conv = parseConversation(forwardedConv("1", ["real"]));
+  assert.equal(conv?.customerContactId, "real");
+  const back = restoreSaved(JSON.parse(JSON.stringify({ v: 1, truncated: false, conversations: [conv], tickets: [] })), NOW);
+  assert.equal(back?.conversations[0]?.customerContactId, "real");
 });
