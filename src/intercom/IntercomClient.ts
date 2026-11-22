@@ -322,6 +322,22 @@ export class IntercomClient {
     }
   }
 
+  // Name and email of one contact. null when it is gone.
+  async getContactIdentity(contactId: string): Promise<{ name: string | null; email: string | null } | null> {
+    try {
+      const data = await this.json<{ name?: string | null; email?: string | null }>(
+        `/contacts/${encodeURIComponent(contactId)}`,
+        "GET",
+        undefined,
+        "contact get"
+      );
+      return { name: data.name?.trim() || null, email: data.email?.trim().toLowerCase() || null };
+    } catch (e) {
+      if (e instanceof IntercomHttpError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
   // Primary contact behind a conversation, for the conversations this bot did
   // NOT create: email, website Messenger, Sentry feedback imports. The Discord
   // bridge knows its customer from its own link table; everything else only
@@ -367,6 +383,17 @@ export class IntercomClient {
     return (data.contacts?.contacts ?? [])
       .filter((c) => c.id != null)
       .map((c) => ({ id: String(c.id), email: c.email?.trim().toLowerCase() || null }));
+  }
+
+  // Attach a contact to a conversation as a participant: replies email them
+  // from then on.
+  async addConversationParticipant(conversationId: string, contactId: string, adminId: string): Promise<void> {
+    await this.json(
+      `/conversations/${encodeURIComponent(conversationId)}/customers`,
+      "POST",
+      { admin_id: adminId, customer: { intercom_user_id: contactId } },
+      "conversation participant add"
+    );
   }
 
   // Detach one contact from a conversation. Intercom refuses to remove the last
@@ -1191,6 +1218,11 @@ export class IntercomClient {
       if (e instanceof IntercomHttpError && e.status === 404) return null;
       throw e;
     }
+  }
+
+  // One page of conversations for any search query (raw objects).
+  async searchConversationsByQueryRaw(query: object, startingAfter?: string | null): Promise<QueueRawPage> {
+    return this.queueSearch("/conversations/search", "conversations", query, startingAfter, "conversation search");
   }
 
   // One ticket as the queue reads it (state and type). null when it is gone.
