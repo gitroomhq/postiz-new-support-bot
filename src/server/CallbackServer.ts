@@ -9,9 +9,8 @@ import { metricCount } from "../util/instrument";
 import { exportIntercomWebhook } from "../metrics/MetricsExporter";
 import { TemporalBufferedError } from "../temporal/producers";
 import { mountPanel, parseCookies, PANEL_SECURITY_HEADERS, type MountedPanelRoute } from "./panelMount";
-import type { QueueRoute } from "../queue/QueuePanel";
-import type { QueueRedirect } from "../queue/QueueAuth";
-import { renderQueueNavigation } from "../queue/html/queueNavigation";
+import type { SignInRedirect, WebSignIn } from "../auth/oidc/WebSignIn";
+import { renderSignInNavigation } from "../auth/oidc/navigationHtml";
 
 const httpLog = log.child("http");
 
@@ -67,17 +66,14 @@ export interface ResendWebhookRoute {
   ) => Promise<"stored" | "duplicate" | "ignored" | "forbidden">;
 }
 
-// Admin web panel (/config + /intercom): token→cookie exchange on GET,
-// cookie-authed API, with its own route prefixes and cookies so no two panels'
-// sessions collide. The transport belts (per-IP throttle, security headers
-// with a per-response CSP nonce, CSRF checks) live in panelMount.ts. Mounted
-// twice: the standalone bootstrap path and /panel/config inside the merged
-// surface, which is why page() may serve without minting a session cookie.
+// Admin web panel (/config + /intercom): lives at /panel/config inside the
+// dashboard surface and reads the dashboard's session cookie. The transport
+// belts (per-IP throttle, security headers with a per-response CSP nonce, CSRF
+// checks) live in panelMount.ts.
 export type AdminPanelRoute = MountedPanelRoute;
 
 // Stripe dashboard (account-wide, standing web surface). Same transport
-// contract; page() additionally receives the session cookie so a standing
-// session can resume without a fresh link token.
+// contract.
 export type DashboardRoute = MountedPanelRoute;
 
 type RawBodyRequest = Request & { rawBody?: Buffer };
@@ -103,8 +99,9 @@ export class CallbackServer {
     private dashboard?: DashboardRoute,
     private sentryWebhook?: SentryWebhookRoute,
     private resendWebhook?: ResendWebhookRoute,
-    private queue?: QueueRoute,
-    private support?: MountedPanelRoute
+    private queue?: MountedPanelRoute,
+    private support?: MountedPanelRoute,
+    private signIn?: WebSignIn
   ) {
     this.app = express();
     // req.ip drives the panel per-IP throttle. Without this, req.ip is the
@@ -264,61 +261,17 @@ export class CallbackServer {
     this.app.get("/billing", (req, res) => {
       res.redirect(302, `/panel${queryStringOf(req)}`);
     });
-    // /admin/panel keeps serving whenever it carries a link token, because that
-    // is the bootstrap link /config hands out in Discord and the only way to
-    // repair a box whose dashboard login is not configured yet. Without a
-    // token it is just a stale bookmark, so it goes to the merged surface.
-    this.app.get("/admin/panel", (req, res, next) => {
-      if (typeof req.query.t === "string" && req.query.t) {
-        next();
-        return;
-      }
-      res.redirect(302, `/panel/config${queryStringOf(req)}`);
+    // The standalone admin panel is gone with its link token: old bookmarks go
+    // to the merged surface, without the query (it may carry a spent token).
+    this.app.get("/admin/panel", (_req, res) => {
+      res.redirect(302, "/panel/config");
     });
 
-    // Admin web panel (/config + /intercom): served locked, unlocks only after
-    // the Discord-side passcode confirm (handled inside the route object).
-    mountPanel(this.app, allowIp, {
-      pagePath: "/admin/panel",
-      apiPath: "/admin/panel/api/:endpoint",
-      cookieName: "__Host-acpanel",
-      metricName: "adminpanel.auth_failures",
-      logLabel: "admin panel",
-      route: () => this.adminPanel,
-    });
-    // The same panel inside the merged surface, reached from the dashboard's
-    // Configuration nav item. It reads the DASHBOARD session cookie, which is
-    // what makes one login cover the whole surface: AdminPanel bridges an
-    // active admin dashboard session into a config session of its own.
-    mountPanel(this.app, allowIp, {
-      pagePath: "/panel/config",
-      apiPath: "/panel/config/api/:endpoint",
-      cookieName: "__Host-billing",
-      metricName: "adminpanel.auth_failures",
-      logLabel: "admin panel (merged)",
-      route: () => this.adminPanel,
-    });
-
-    mountPanel(this.app, allowIp, {
-      pagePath: "/panel",
-      apiPath: "/panel/api/:endpoint",
-      cookieName: "__Host-billing",
-      metricName: "dashboard.auth_failures",
-      logLabel: "billing dashboard",
-      // Dispute evidence proofs (≤4MB) travel as base64 JSON on the normal
-      // api route — never multipart — so this panel takes bigger bodies.
-      jsonLimit: "8mb",
-      // Real path URLs: /panel/customers/cus_… serves the shell so
-      // copied links deep-load; the client router owns the path from there.
-      spaWildcard: true,
-      route: () => this.dashboard,
-    });
-
-    // Intercom Queue (/queue): its own shell, cookie and Intercom OAuth
-    // sign-in, nothing shared with /panel. The two OAuth routes register
-    // BEFORE the mount: its spaWildcard GET /queue/*splat would otherwise
-    // answer them with the shell (covered by __tests__/panelRoutes.test.ts).
-    const sendRedirect = (res: express.Response, r: QueueRedirect) => {
+    // The one sign-in for every web page: /auth/start sends the person to the
+    // identity provider, /auth/callback creates the session of the page they
+    // came from. Both register BEFORE the panel mounts so the pages' SPA
+    // wildcards never answer them.
+    const sendRedirect = (res: express.Response, r: SignInRedirect) => {
       if (r.status === 404) {
         res.status(404).set({ "Cache-Control": "no-store", ...PANEL_SECURITY_HEADERS }).send("Not found");
         return;
@@ -335,23 +288,11 @@ export class CallbackServer {
         ...PANEL_SECURITY_HEADERS,
       });
       if (r.setCookies.length) res.setHeader("Set-Cookie", r.setCookies);
-      res.send(renderQueueNavigation(r.location, nonce));
+      res.send(renderSignInNavigation(r.location, nonce));
     };
-    this.app.get("/queue/oauth/start", (req, res) => {
-      const queue = this.queue;
-      if (!queue) {
-        res.status(404).send("Not found");
-        return;
-      }
-      if (!allowIp(req.ip)) {
-        res.status(429).set("Cache-Control", "no-store").send("Too many requests.");
-        return;
-      }
-      sendRedirect(res, queue.oauthStart());
-    });
-    this.app.get("/queue/oauth/callback", async (req, res) => {
-      const queue = this.queue;
-      if (!queue) {
+    this.app.get("/auth/start", async (req, res) => {
+      const signIn = this.signIn;
+      if (!signIn) {
         res.status(404).send("Not found");
         return;
       }
@@ -360,17 +301,63 @@ export class CallbackServer {
         return;
       }
       try {
-        const r = await queue.oauthCallback(
+        sendRedirect(res, await signIn.start({ app: req.query.app, to: req.query.to, confirm: req.query.confirm }));
+      } catch (e) {
+        httpLog.error("sign-in start failed", e);
+        res.status(500).send("Internal error");
+      }
+    });
+    this.app.get("/auth/callback", async (req, res) => {
+      const signIn = this.signIn;
+      if (!signIn) {
+        res.status(404).send("Not found");
+        return;
+      }
+      if (!allowIp(req.ip)) {
+        res.status(429).set("Cache-Control", "no-store").send("Too many requests.");
+        return;
+      }
+      try {
+        const r = await signIn.callback(
           { code: req.query.code, state: req.query.state, error: req.query.error },
-          parseCookies(req.headers.cookie)["__Host-queue-oauth"] ?? "",
+          parseCookies(req.headers.cookie),
           { ip: req.ip, ua: req.header("user-agent") }
         );
         sendRedirect(res, r);
       } catch (e) {
-        httpLog.error("queue oauth callback failed", e);
-        sendRedirect(res, { status: 302, location: "/queue?e=error", setCookies: [] });
+        httpLog.error("sign-in callback failed", e);
+        sendRedirect(res, { status: 302, location: "/", setCookies: [] });
       }
     });
+
+    // The configuration panel inside the merged surface, reached from the
+    // dashboard's Configuration nav item. It reads the dashboard session
+    // cookie, so one sign-in covers the whole surface.
+    mountPanel(this.app, allowIp, {
+      pagePath: "/panel/config",
+      apiPath: "/panel/config/api/:endpoint",
+      cookieName: "__Host-billing",
+      metricName: "adminpanel.auth_failures",
+      logLabel: "admin panel",
+      route: () => this.adminPanel,
+    });
+
+    mountPanel(this.app, allowIp, {
+      pagePath: "/panel",
+      apiPath: "/panel/api/:endpoint",
+      cookieName: "__Host-billing",
+      metricName: "dashboard.auth_failures",
+      logLabel: "billing dashboard",
+      // Dispute evidence proofs (≤4MB) travel as base64 JSON on the normal
+      // api route, never multipart, so this panel takes bigger bodies.
+      jsonLimit: "8mb",
+      // Real path URLs: /panel/customers/cus_… serves the shell so
+      // copied links deep-load; the client router owns the path from there.
+      spaWildcard: true,
+      route: () => this.dashboard,
+    });
+
+    // Intercom Queue (/queue): its own shell and cookie.
     mountPanel(this.app, allowIp, {
       pagePath: "/queue",
       apiPath: "/queue/api/:endpoint",
@@ -382,8 +369,7 @@ export class CallbackServer {
       route: () => this.queue,
     });
 
-    // Support dashboard (/support): its own shell and cookie; signed in with
-    // a code from /support in Discord, a DM code and a password.
+    // Support dashboard (/support): its own shell and cookie.
     mountPanel(this.app, allowIp, {
       pagePath: "/support",
       apiPath: "/support/api/:endpoint",

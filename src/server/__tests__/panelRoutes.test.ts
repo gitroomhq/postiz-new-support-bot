@@ -67,28 +67,13 @@ test("/billing redirects to the merged panel, query string intact", async () => 
   assert.equal(deep.headers.get("location"), "/panel?t=abc&x=1");
 });
 
-test("/admin/panel without a token redirects to /panel/config", async () => {
+test("/admin/panel always redirects to /panel/config and drops the query string", async () => {
   await start();
-  const res = await fetch(`${base}/admin/panel`, { redirect: "manual" });
-  assert.equal(res.status, 302);
-  assert.equal(res.headers.get("location"), "/panel/config");
-
-  // An empty token is not a token.
-  const empty = await fetch(`${base}/admin/panel?t=`, { redirect: "manual" });
-  assert.equal(empty.status, 302);
-  assert.equal(empty.headers.get("location"), "/panel/config?t=");
-});
-
-test("/admin/panel?t= keeps serving: it is the Discord bootstrap link", async () => {
-  // This is how a box whose dashboard login is not configured yet gets
-  // repaired. If the redirect ever swallows it, the box is unrecoverable from
-  // Discord.
-  await start();
-  const res = await fetch(`${base}/admin/panel?t=linktoken`, { redirect: "manual" });
-  assert.equal(res.status, 200);
-  const body = await res.text();
-  assert.match(body, /<title>admin<\/title>/);
-  assert.match(body, /token=linktoken/);
+  for (const path of ["/admin/panel", "/admin/panel?t=", "/admin/panel?t=linktoken"]) {
+    const res = await fetch(`${base}${path}`, { redirect: "manual" });
+    assert.equal(res.status, 302, path);
+    assert.equal(res.headers.get("location"), "/panel/config", path);
+  }
 });
 
 test("/panel/config serves the admin shell, not the dashboard wildcard", async () => {
@@ -126,17 +111,9 @@ test("/panel and its deep links still reach the dashboard", async () => {
 // is what actually broke: DiscordBot handed CallbackServer a forwarding object
 // literal that named only `token`, so the cookie and the mount path were
 // dropped and every visit rendered the standalone "link expired" page.
-const realPanel = new AdminPanel(
-  { adminPanelEpoch: () => 1 } as never,
-  {} as never,
-  { get: () => null } as never,
-  {} as never,
-  [],
-  undefined
-);
+const realPanel = new AdminPanel({} as never, {} as never, [], () => "guild-1");
 realPanel.bindSharedAuth({
-  authenticate: async (cookie) =>
-    cookie === "dash-session" ? { actor: { id: "42", name: "Ada", isAdmin: true }, state: "active" } : null,
+  authenticate: async (cookie) => (cookie === "dash-session" ? { actor: { id: "42", name: "Ada", isAdmin: true } } : null),
 });
 
 const realServer = new CallbackServer(
@@ -175,8 +152,23 @@ test("a dashboard cookie opens the real config panel, rendered for the mount it 
   }
 });
 
-// The Intercom Queue mounts with spaWildcard too: its OAuth routes must be
-// registered first or GET /queue/*splat answers them with the shell.
+// The Intercom Queue mounts with spaWildcard too, and the shared sign-in routes
+// (/auth/*) must be registered ahead of every page mount.
+const signInStub = {
+  start: async (query: Record<string, unknown>) => ({
+    status: 302 as const,
+    location: `https://auth.example.com/authorize?app=${String(query.app)}&to=${String(query.to)}&confirm=${String(query.confirm)}`,
+    setCookies: ["__Host-signin=flow; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600"],
+  }),
+  callback: async (query: Record<string, unknown>, cookies: Record<string, string>) => ({
+    status: 302 as const,
+    location: `/queue?code=${String(query.code)}&flow=${cookies["__Host-signin"]}`,
+    setCookies: [
+      "__Host-signin=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+      "__Host-queue=session1; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=3600",
+    ],
+  }),
+};
 const queueServer = new CallbackServer(
   { server: { port: 0 } } as never,
   {} as never,
@@ -188,42 +180,36 @@ const queueServer = new CallbackServer(
   undefined,
   undefined,
   undefined,
-  {
-    ...shell("queue"),
-    oauthStart: () => ({ status: 302, location: "https://app.intercom.com/oauth?state=s", setCookies: ["__Host-queue-oauth=n; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600"] }),
-    oauthCallback: async (query, oauthCookie) => ({
-      status: 302,
-      location: `/queue?code=${String(query.code)}&cookie=${oauthCookie}`,
-      setCookies: [
-        "__Host-queue-oauth=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
-        "__Host-queue=session1; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=3600",
-      ],
-    }),
-  }
+  shell("queue"),
+  undefined,
+  signInStub as never
 );
 const queueApp = (queueServer as unknown as { app: Express }).app;
 
-test("/queue/oauth/* reach the OAuth handlers, not the /queue shell; /queue deep links get the shell", async () => {
+test("/auth/* reach the shared sign-in, not the /queue shell; /queue deep links get the shell", async () => {
   const s = queueApp.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => s.once("listening", resolve));
   const at = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
   try {
-    const start = await fetch(`${at}/queue/oauth/start`, { redirect: "manual" });
+    const start = await fetch(`${at}/auth/start?app=queue&to=/queue/inbox&confirm=1`, { redirect: "manual" });
     assert.equal(start.status, 200);
     assert.equal(start.headers.get("location"), null);
-    assert.match(await start.text(), /<meta http-equiv="refresh" content="0;url=https:\/\/app.intercom.com\/oauth\?state=s">/);
-    assert.match(start.headers.get("set-cookie") ?? "", /__Host-queue-oauth=n/);
+    assert.match(await start.text(), /<meta http-equiv="refresh" content="0;url=https:\/\/auth.example.com\/authorize\?app=queue&amp;to=\/queue\/inbox&amp;confirm=1">/);
+    assert.match(start.headers.get("set-cookie") ?? "", /__Host-signin=flow/);
     assert.equal(start.headers.get("referrer-policy"), "no-referrer");
 
-    const cb = await fetch(`${at}/queue/oauth/callback?code=abc&state=s`, {
+    const cb = await fetch(`${at}/auth/callback?code=abc&state=s`, {
       redirect: "manual",
-      headers: { Cookie: "__Host-queue-oauth=nonce1; __Host-queue=other" },
+      headers: { Cookie: "__Host-signin=flow1; __Host-queue=other" },
     });
     assert.equal(cb.status, 200);
     assert.equal(cb.headers.get("location"), null);
-    assert.match(await cb.text(), /content="0;url=\/queue\?code=abc&amp;cookie=nonce1"/);
+    assert.match(await cb.text(), /content="0;url=\/queue\?code=abc&amp;flow=flow1"/);
     assert.equal(cb.headers.getSetCookie().length, 2);
-    assert.match(cb.headers.get("set-cookie") ?? "", /__Host-queue=session1/);
+    assert.match(cb.headers.get("set-cookie") ?? "", /__Host-signin=;/);
+
+    const gone = await fetch(`${at}/queue/oauth/start`);
+    assert.match(await gone.text(), /<title>queue<\/title>/, "the old route is only a SPA path now");
 
     const root = await fetch(`${at}/queue`);
     assert.match(await root.text(), /<title>queue<\/title>/);
@@ -241,7 +227,19 @@ test("/queue/oauth/* reach the OAuth handlers, not the /queue shell; /queue deep
   }
 });
 
-test("queue OAuth navigation survives a proxy replacing Location on every response", async () => {
+test("without a bound sign-in /auth/* answer 404", async () => {
+  const s = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => s.once("listening", resolve));
+  const at = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+  try {
+    assert.equal((await fetch(`${at}/auth/start?app=support`, { redirect: "manual" })).status, 404);
+    assert.equal((await fetch(`${at}/auth/callback?code=a&state=b`, { redirect: "manual" })).status, 404);
+  } finally {
+    s.close();
+  }
+});
+
+test("sign-in navigation survives a proxy replacing Location on every response", async () => {
   const edge = express();
   edge.use((_req, res, next) => {
     res.setHeader("Location", "https://postiz.com/api/success");
@@ -253,10 +251,10 @@ test("queue OAuth navigation survives a proxy replacing Location on every respon
   const at = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
   try {
     for (const [path, destination] of [
-      ["/queue/oauth/start", "https://app.intercom.com/oauth?state=s"],
-      ["/queue/oauth/callback?code=abc&state=s", "/queue?code=abc&amp;cookie=nonce1"],
+      ["/auth/start?app=queue&to=/queue&confirm=0", "https://auth.example.com/authorize?app=queue&amp;to=/queue&amp;confirm=0"],
+      ["/auth/callback?code=abc&state=s", "/queue?code=abc&amp;flow=nonce1"],
     ]) {
-      const response = await fetch(`${at}${path}`, { redirect: "manual", headers: { Cookie: "__Host-queue-oauth=nonce1" } });
+      const response = await fetch(`${at}${path}`, { redirect: "manual", headers: { Cookie: "__Host-signin=nonce1" } });
       assert.equal(response.status, 200, "a 200 ignores the proxy's Location header");
       assert.equal(response.headers.get("location"), "https://postiz.com/api/success");
       assert.equal(response.headers.get("cache-control"), "no-store");

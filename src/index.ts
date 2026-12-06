@@ -66,17 +66,15 @@ import { AssignmentService } from "./intercom/AssignmentService";
 import { ReplyStateService, formatReplySyncReport } from "./intercom/ReplyStateService";
 import { CloseStateService, formatCloseSweep } from "./intercom/CloseStateService";
 import { IntercomAdmin } from "./bot/IntercomAdmin";
-import { AdminPanelTokens } from "./adminpanel/AdminPanelTokens";
-import { AdminPanelSessions } from "./adminpanel/AdminPanelSessions";
 import { AdminPanel } from "./adminpanel/AdminPanel";
 import { AdminPanelDiscord } from "./adminpanel/AdminPanelDiscord";
-import { DashboardTokens } from "./dashboard/DashboardTokens";
-import { StandingDashboardAuth } from "./dashboard/DashboardAuth";
-import { CredentialStore } from "./dashboard/auth/CredentialStore";
+import { DashboardAuth } from "./dashboard/DashboardAuth";
+import { OidcClient } from "./auth/oidc/OidcClient";
+import { WebSignIn } from "./auth/oidc/WebSignIn";
+import { AreaMenus } from "./auth/oidc/areas";
 import { DashboardDbSessions } from "./dashboard/auth/DashboardDbSessions";
 import { DashboardAudit } from "./dashboard/auth/DashboardAudit";
 import { Dashboard } from "./dashboard/Dashboard";
-import { DashboardDiscord } from "./dashboard/DashboardDiscord";
 import { DashboardActionGateway } from "./dashboard/DashboardActions";
 import { GlobalSearch } from "./dashboard/search/GlobalSearch";
 import { HomeMetrics } from "./dashboard/metrics/HomeMetrics";
@@ -111,7 +109,7 @@ import { makeAuditBillingHub } from "./adminpanel/sections/auditBillingHub";
 import { makeDisputesHub } from "./adminpanel/sections/disputesHub";
 import { makeWorkflowHub } from "./adminpanel/sections/workflowHub";
 import { makeAccessHub } from "./adminpanel/sections/accessHub";
-import { makeDashboardHub } from "./adminpanel/sections/dashboardHub";
+import { makeSignInHub } from "./adminpanel/sections/signInHub";
 import { makeAutomationHub } from "./adminpanel/sections/automationHub";
 import { makeBridgeHub } from "./adminpanel/sections/bridgeHub";
 import { makeMaintenanceHub } from "./adminpanel/sections/maintenanceHub";
@@ -120,7 +118,7 @@ import { makeAssignmentHub } from "./adminpanel/sections/assignmentHub";
 import { makeQueueHub } from "./adminpanel/sections/queueHub";
 import { makeSupportHub } from "./adminpanel/sections/supportHub";
 import { SupportSessions } from "./support/SupportSessions";
-import { SupportActionLog, SupportCredentials, SupportLookupLog } from "./support/SupportStores";
+import { SupportActionLog, SupportLookupLog } from "./support/SupportStores";
 import { SupportAuth, SUPPORT_BASE_PATH } from "./support/SupportAuth";
 import { SupportData } from "./support/SupportData";
 import { SupportViews } from "./support/supportViews";
@@ -571,7 +569,7 @@ async function main() {
   slaEnforcer.setCloseStates(closeStateService);
 
   // Intercom Queue (/queue): the tickets waiting on a teammate reply, signed
-  // in with Intercom OAuth (its own Developer Hub app), data read with the
+  // in through the identity provider (/config → Sign-in), data read with the
   // bridge's token. Ships off; configured in /intercom → Queue. The list is
   // kept live from the Intercom webhooks and saved for restarts.
   const queueData = new QueueData(intercomClient, settingsStore);
@@ -580,23 +578,30 @@ async function main() {
   replyStateService.setQueueResolvedCheck((conversationId) => queueData.isResolved(conversationId));
   intercomWebhookHandler.setQueueListener((topic, itemId) => queueData.noteWebhook(topic, itemId));
   const queueSessions = new QueueSessions(prisma);
+  // One sign-in through the identity provider for every web page: /support,
+  // /queue and /panel register with it and share /auth/start and /auth/callback.
+  const oidcClient = new OidcClient(settingsStore);
+  const webSignIn = new WebSignIn(settingsStore, oidcClient);
+  // The switch between the dashboard's areas (support, queue, billing, settings).
+  const areaMenus = new AreaMenus(async () => queueData.readySnapshot()?.items.length ?? null);
   const queueAuth = new QueueAuth(settingsStore, queueData, queueSessions, (event) => {
     const who = event.teammate
-      ? [event.teammate.name ?? "unknown", event.teammate.email ? `(${event.teammate.email})` : "", event.teammate.id ? `· admin ${event.teammate.id}` : ""]
+      ? [event.teammate.name ?? "unknown", event.teammate.email ? `(${event.teammate.email})` : "", event.teammate.id ? `· ${event.teammate.id}` : ""]
           .filter(Boolean)
           .join(" ")
-      : "unknown (Intercom never named them)";
+      : "unknown";
     void auditLogger.log({
       title: "🚫 Intercom Queue sign-in refused",
       severity: "warn",
       fields: [
-        { name: "Teammate", value: who },
+        { name: "Person", value: who },
         { name: "Reason", value: event.reason },
         ...(event.ip ? [{ name: "IP", value: event.ip, inline: true }] : []),
       ],
     });
-  });
-  const queuePanel = new QueuePanel(settingsStore, queueAuth, new QueueViews(queueData, settingsStore, Date.now, slaBreachBoard));
+  }, oidcClient);
+  webSignIn.register(queueAuth);
+  const queuePanel = new QueuePanel(settingsStore, queueAuth, new QueueViews(queueData, settingsStore, Date.now, slaBreachBoard), undefined, areaMenus);
   const queueOps = {
     liveSessions: () => queueSessions.countLive(settingsStore.queueEpoch()),
     signOutAll: async () => {
@@ -768,8 +773,6 @@ async function main() {
   // Built after `bot` because the guild snapshot reads bot.client (created in the
   // DiscordBot constructor). Bound in before start() so CallbackServer gets the
   // route and the adminpanel_* interactions dispatch.
-  const adminPanelTokens = new AdminPanelTokens(settingsStore);
-  const adminPanelSessions = new AdminPanelSessions();
   const guildSnapshot = new GuildSnapshotProvider(() => bot.client);
   // Temporal worker-pause is defined after bot.start(); hold it late-bound so the
   // infra hub's toggle can reach it at request time.
@@ -777,9 +780,6 @@ async function main() {
     setEnabled: ((on: boolean) => Promise<void>) | null;
     tlsSource: (() => "vault" | "env-files" | null) | null;
   } = { setEnabled: null, tlsSource: null };
-  // Dashboard credential reset is defined after the dashboard stack below,
-  // held late-bound so the Dashboard hub's action can reach it at request time.
-  const dashboardOps: { resetCredentials: ((userId: string) => Promise<number>) | null } = { resetCredentials: null };
   const fmtReport = (r: unknown): string =>
     r && typeof r === "object" ? Object.entries(r).map(([k, v]) => `${k}: ${v}`).join(", ") : String(r);
   const listIntercomAdmins = () => intercomClient.listAdmins().then((a) => a.map((x) => ({ id: x.id, name: x.name ?? x.id })));
@@ -791,21 +791,20 @@ async function main() {
   // Support dashboard (/support): staff look customers up, refund, cancel,
   // change name, address and VAT ID, and take an address off Resend's
   // suppression list. Billing actions run at once, or queue for an admin in
-  // /billing → Approvals while the hub's approval switch is on. Signed in with
-  // a code from /support in Discord, a DM code and a password. Ships on;
+  // /billing → Approvals while the hub's approval switch is on. Signed in
+  // through the identity provider (/config → Sign-in). Ships on;
   // switched in the web /config Support Dashboard hub.
   const supportSessions = new SupportSessions(prisma);
-  const supportCredentials = new SupportCredentials(prisma);
   const supportLookups = new SupportLookupLog(prisma);
   const supportActions = new SupportActionLog(prisma, approvalStore);
   void supportActions
     .importLegacy()
     .catch((e) => bootLog.warn("support activity import failed", { "error.message": e instanceof Error ? e.message : String(e) }));
-  const supportDiscord = new SupportDiscord(settingsStore, approvalStore, (id) => bot.staffMemberById(id));
+  const supportDiscord = new SupportDiscord(settingsStore, approvalStore);
   supportDiscord.bindClient(bot.client);
   supportDiscord.bindActivity(supportActions);
-  const supportAuth = new SupportAuth(settingsStore, supportDiscord, supportSessions, supportCredentials);
-  supportDiscord.bindAuth(supportAuth);
+  const supportAuth = new SupportAuth(settingsStore, supportSessions, oidcClient);
+  webSignIn.register(supportAuth);
   billingActionService.bindOutcomeListener((approvalId) => supportDiscord.onOutcome(approvalId));
   const supportPanel = new SupportPanel(
     settingsStore,
@@ -819,7 +818,9 @@ async function main() {
       settings: settingsStore,
       email: emailDelivery,
       money: stripeClient,
-    })
+    }),
+    () => webSignIn.ready(),
+    areaMenus
   );
   bot.bindSupport({ panel: supportPanel, discord: supportDiscord });
 
@@ -879,7 +880,7 @@ async function main() {
         return rows.map((x) => `${x.kind}: ${x.created ? "created" : x.listId ? "exists" : "failed"}${x.error ? ` (${x.error})` : ""}`).join("; ");
       },
     }),
-    makeDashboardHub({ resetCredentials: (userId) => dashboardOps.resetCredentials?.(userId) ?? Promise.resolve(0) }),
+    makeSignInHub(),
     makeAccessHub({ listIntercomAdmins }),
     makeBridgeHub({ listTeams: () => intercomClient.listTeams(), listTags: () => intercomClient.listTags() }),
     makeSlaHub({ ruleStore: slaRuleStore }),
@@ -906,8 +907,6 @@ async function main() {
         await settingsStore.bumpSupportDashEpoch();
         return supportSessions.deleteAll();
       },
-      listPasswords: (offset, limit) => supportCredentials.list(offset, limit),
-      resetPassword: (id) => supportAuth.resetPassword(id),
       listLookups: (offset, limit) => supportLookups.list(offset, limit),
       listActions: (offset, limit) => supportActions.list(null, null, offset, limit),
       pageUrl: () => {
@@ -916,31 +915,19 @@ async function main() {
       },
     }),
   ];
-  const adminPanel = new AdminPanel(settingsStore, adminPanelTokens, adminPanelSessions, guildSnapshot, adminHubs);
-  const adminPanelDiscord = new AdminPanelDiscord(settingsStore, adminPanelTokens, adminPanelSessions);
+  const adminPanel = new AdminPanel(settingsStore, guildSnapshot, adminHubs, () => bot.primaryGuildId(), undefined, areaMenus);
+  const adminPanelDiscord = new AdminPanelDiscord(settingsStore);
   bot.bindAdminPanel({ panel: adminPanel, discord: adminPanelDiscord });
 
-  // Stripe dashboard (/dashboard): the account-wide web surface replacing
-  // /billing over time. Third panel on the panelMount substrate. Standing auth:
-  // passkey → passphrase → Discord DM activation, DB-backed 7d/30d sessions;
-  // the Discord-minted link + passcode stays as break-glass/bootstrap.
-  const dashboardTokens = new DashboardTokens(settingsStore);
-  const dashboardCredentials = new CredentialStore(prisma);
-  dashboardCredentials.bindVault(vaultService);
+  // Stripe dashboard (/panel): the account-wide web surface. Signed in through
+  // the identity provider; DB-backed 7d/30d sessions, groups re-read every
+  // five minutes.
   const dashboardDbSessions = new DashboardDbSessions(prisma);
   const dashboardAudit = new DashboardAudit(prisma);
-  const dashboardAuth = new StandingDashboardAuth(
-    settingsStore,
-    dashboardTokens,
-    dashboardDbSessions,
-    dashboardCredentials,
-    dashboardAudit
-  );
-  dashboardOps.resetCredentials = (userId) => dashboardAuth.resetCredentials(userId);
-  // One login for the whole admin surface: the configuration panel accepts a
-  // BILLING dashboard session instead of running a second passcode ceremony.
-  // Its own token path stays as the bootstrap route for a box whose dashboard
-  // is not yet configured.
+  const dashboardAuth = new DashboardAuth(settingsStore, dashboardDbSessions, dashboardAudit, oidcClient);
+  webSignIn.register(dashboardAuth);
+  // One login for the whole admin surface: the configuration panel reads the
+  // dashboard's session.
   adminPanel.bindSharedAuth({ authenticate: (cookie) => dashboardAuth.authenticate(cookie) });
   const dashboardGateway = new DashboardActionGateway(billingActionService, stripeClient, sessionStore);
   const dashboardStores = { session: sessionStore, dispute: disputeStore, block: blockStore, qol: qolStore, moneyOut: moneyOutStore };
@@ -979,7 +966,7 @@ async function main() {
     makeMoneyOutSection(),
     makeReportsSection(),
     makeBookmarksSection(),
-    makeSecuritySection({ credentials: dashboardCredentials, sessions: dashboardDbSessions, audit: dashboardAudit }),
+    makeSecuritySection({ sessions: dashboardDbSessions, audit: dashboardAudit }),
   ];
   const dashboard = new Dashboard(settingsStore, dashboardAuth, dashboardSections, {
     stripe: stripeClient,
@@ -988,12 +975,10 @@ async function main() {
     billing: { actions: billingActionService, gateway: dashboardGateway, moneyOut: moneyOutService },
     search: new GlobalSearch(stripeClient, dashboardStores, postizIdentity),
     metrics: dashboardMetrics,
-  });
-  const dashboardDiscord = new DashboardDiscord(settingsStore, dashboardTokens, dashboardAuth);
-  dashboardAuth.bindNotifier(dashboardDiscord);
-  dashboardDiscord.bindClient(bot.client);
-  bot.bindDashboard({ panel: dashboard, discord: dashboardDiscord });
+  }, () => webSignIn.ready(), undefined, areaMenus);
+  bot.bindDashboard({ panel: dashboard });
   bot.bindQueue(queuePanel);
+  bot.bindSignIn(webSignIn);
 
   // --worker-only: log the Discord client in (activities need it) but skip
   // slash-command registration + the HTTP surface; the Temporal worker always

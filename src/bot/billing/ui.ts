@@ -257,9 +257,7 @@ export function buildRootPanel(stripe: StripeClient): Panel {
       ),
       buttonRow(
         btn("billadmin_hub:business", "Business", ButtonStyle.Secondary),
-        btn("dashpanel_open", "Open Web Dashboard", ButtonStyle.Success),
-        btn("dashpanel_activate", "Activate session", ButtonStyle.Secondary),
-        btn("dashpanel_revcode", "Show destructive-action code", ButtonStyle.Secondary)
+        btn("dashpanel_open", "Open Web Dashboard", ButtonStyle.Success)
       ),
     ],
   };
