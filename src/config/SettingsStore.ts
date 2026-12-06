@@ -1,5 +1,4 @@
 import { autoStages, autoSubmits, isDisputePhase, type DisputePhase } from "../bot/billing/disputePhase";
-import { randomBytes } from "node:crypto";
 import { Prisma, PrismaClient, BotSettings, StatusTag } from "../generated/prisma/client";
 import type { SentryRuntimeConfig } from "../util/logger";
 import type { InfluxRuntimeConfig } from "../metrics/InfluxWriter";
@@ -34,9 +33,24 @@ export type IntercomRegion = "us" | "eu" | "au";
 // directly too.
 export type BillingActionLevel = "none" | "approval" | "admin" | "all";
 
-// Dashboard allowlist role: "admin" = full authority (per-action levels still
-// apply), "operator" = read-only + registry actions at their configured level.
+// Dashboard role from the person's groups: "admin" = full authority (per-action
+// levels still apply), "operator" = read-only + registry actions at their
+// configured level.
 export type DashboardAdminRole = "admin" | "operator";
+
+// Group names at the identity provider that open each web page.
+export interface AuthentikGroups {
+  support: string; // /support
+  queue: string; // /queue
+  admin: string; // /panel in full, the web /config, approvals
+  operator: string; // /panel, read-only plus actions at their configured level
+}
+export const DEFAULT_AUTHENTIK_GROUPS: AuthentikGroups = {
+  support: "App: Support Dashboard",
+  queue: "App: Intercom Queue",
+  admin: "App: Support Admin",
+  operator: "App: Billing Operator",
+};
 
 // Intercom Queue exclusions: teams, tags and ticket types never listed.
 export interface QueueExclusions {
@@ -98,11 +112,10 @@ export type GlobalSecretColumn =
   | "sentryReadToken"
   | "sentryWebhookSecret"
   | "influxToken"
-  | "yubicoApiSecret"
   | "postizApiKey"
   | "resendApiKey"
   | "resendWebhookSecret"
-  | "queueOauthClientSecret";
+  | "authentikClientSecret";
 
 export const GLOBAL_SECRETS: Record<GlobalSecretColumn, { integration: VaultIntegration; field: string }> = {
   intercomAccessToken: { integration: "intercom", field: "accessToken" },
@@ -112,13 +125,10 @@ export const GLOBAL_SECRETS: Record<GlobalSecretColumn, { integration: VaultInte
   sentryReadToken: { integration: "sentry", field: "readToken" },
   sentryWebhookSecret: { integration: "sentry", field: "webhookSecret" },
   influxToken: { integration: "influx", field: "token" },
-  yubicoApiSecret: { integration: "yubico", field: "apiSecret" },
   postizApiKey: { integration: "postiz", field: "apiKey" },
   resendApiKey: { integration: "resend", field: "apiKey" },
   resendWebhookSecret: { integration: "resend", field: "webhookSecret" },
-  // The Intercom Queue's OAuth app is a second Developer Hub app on the same
-  // workspace, so its secret lives in the intercom entry beside the bridge's.
-  queueOauthClientSecret: { integration: "intercom", field: "queueOauthClientSecret" },
+  authentikClientSecret: { integration: "authentik", field: "clientSecret" },
 };
 
 // Panel-facing storage state of a global secret column.
@@ -716,43 +726,10 @@ export class SettingsStore {
     });
   }
 
-  // Panel-token HMAC key: machine-generated, encrypted with the LOCAL crypto
-  // key (deliberately NOT vault-routed: it signs short-lived links, and
-  // rotation is just clearing the column). Never displayed or echoed.
-  panelTokenSecret(): string | null {
-    const raw = this.settings.panelTokenSecret;
-    return raw ? decryptSecret(raw) : null;
-  }
-
-  async ensurePanelTokenSecret(): Promise<string> {
-    const existing = this.panelTokenSecret();
-    if (existing) return existing;
-    const secret = randomBytes(32).toString("hex");
-    this.settings = await this.prisma.botSettings.update({
-      where: { id: "global" },
-      data: { panelTokenSecret: encryptSecret(secret) },
-    });
-    return secret;
-  }
-
-  // Admin web-panel (/config + /intercom) revocation epoch. Admin
-  // tokens/sessions embed this value; bumping it revokes them all.
-  adminPanelEpoch(): number {
-    return this.settings.adminPanelEpoch;
-  }
-
-  async bumpAdminPanelEpoch(): Promise<number> {
-    this.settings = await this.prisma.botSettings.update({
-      where: { id: "global" },
-      data: { adminPanelEpoch: { increment: 1 } },
-    });
-    return this.settings.adminPanelEpoch;
-  }
-
   // ---- Stripe dashboard (/dashboard) ----
 
   // Kill switch: the /dashboard routes answer 404 while off. Default OFF:
-  // enabling is a deliberate Discord-side act (Dashboard hub). The web surface
+  // enabling is a deliberate act in /config → Sign-in. The web surface
   // itself may only ever DISABLE (ratchet asymmetry: a compromised session can
   // reduce its own privilege but never restore it).
   dashboardEnabled(): boolean {
@@ -766,61 +743,8 @@ export class SettingsStore {
     });
   }
 
-  // Dashboard allowlist: Discord user ids are the authority (names snapshotted
-  // for display, role defaults to "admin"). Checked at mint AND re-checked on
-  // every authenticated request; removal applies to live sessions immediately.
-  dashboardAdmins(): Array<{ id: string; name: string; role: DashboardAdminRole }> {
-    const raw = this.settings.dashboardAdminsJson as unknown;
-    if (!Array.isArray(raw)) return [];
-    const out: Array<{ id: string; name: string; role: DashboardAdminRole }> = [];
-    for (const entry of raw) {
-      if (entry && typeof entry === "object" && typeof (entry as { id?: unknown }).id === "string") {
-        const id = (entry as { id: string }).id;
-        const name = (entry as { name?: unknown }).name;
-        const role = (entry as { role?: unknown }).role;
-        out.push({
-          id,
-          name: typeof name === "string" && name ? name : id,
-          role: role === "operator" ? "operator" : "admin",
-        });
-      }
-    }
-    return out;
-  }
-
-  // null = not on the allowlist (may not open the dashboard at all).
-  dashboardAdminRole(userId: string): DashboardAdminRole | null {
-    return this.dashboardAdmins().find((a) => a.id === userId)?.role ?? null;
-  }
-
-  async updateDashboardAdmins(admins: Array<{ id: string; name: string; role: DashboardAdminRole }>): Promise<void> {
-    this.settings = await this.prisma.botSettings.update({
-      where: { id: "global" },
-      data: { dashboardAdminsJson: admins },
-    });
-  }
-
-  // Dashboard token HMAC key, separate column from panelTokenSecret so the
-  // dashboard's links (which later include ENROLL links) have an independent
-  // blast radius and rotation lever. Same local-crypto storage idiom.
-  dashboardTokenSecret(): string | null {
-    const raw = this.settings.dashboardTokenSecret;
-    return raw ? decryptSecret(raw) : null;
-  }
-
-  async ensureDashboardTokenSecret(): Promise<string> {
-    const existing = this.dashboardTokenSecret();
-    if (existing) return existing;
-    const secret = randomBytes(32).toString("hex");
-    this.settings = await this.prisma.botSettings.update({
-      where: { id: "global" },
-      data: { dashboardTokenSecret: encryptSecret(secret) },
-    });
-    return secret;
-  }
-
-  // Dashboard revocation epoch: tokens + sessions embed it; bumping ("Revoke
-  // dashboard links" / LOCKDOWN) invalidates everything outstanding instantly.
+  // Dashboard revocation epoch: sessions embed it; bumping ("Sign everyone
+  // out" / LOCKDOWN) ends every /panel session at once.
   dashboardEpoch(): number {
     return this.settings.dashboardEpoch;
   }
@@ -870,18 +794,10 @@ export class SettingsStore {
     return this.settings.queueEnabled;
   }
 
-  queueOauthClientId(): string | null {
-    return this.settings.queueOauthClientId?.trim() || null;
-  }
-
-  queueOauthClientSecret(): string | null {
-    return this.resolveSecret(this.settings.queueOauthClientSecret, "queueOauthClientSecret");
-  }
-
-  // Sign-in works only with both halves of the OAuth app and the bridge's own
-  // Intercom token (the queue reads its data with that token).
+  // Sign-in works with the web sign-in set up and the bridge's own Intercom
+  // token (the queue reads its data with that token).
   queueReady(): boolean {
-    return this.queueEnabled() && this.queueOauthClientId() != null && this.queueOauthClientSecret() != null && this.intercomConfigured();
+    return this.queueEnabled() && this.authentikConfigured() && this.intercomConfigured();
   }
 
   queueEpoch(): number {
@@ -924,20 +840,15 @@ export class SettingsStore {
 
   async updateQueue(data: {
     queueEnabled?: boolean;
-    queueOauthClientId?: string | null;
-    queueOauthClientSecret?: string | null;
     queueFinCountsAsReply?: boolean;
     queueNotesCountAsReply?: boolean;
     queueExclusions?: QueueExclusions;
   }): Promise<void> {
-    const { queueOauthClientSecret, queueExclusions, ...rest } = data;
+    const { queueExclusions, ...rest } = data;
     this.settings = await this.prisma.botSettings.update({
       where: { id: "global" },
       data: {
         ...rest,
-        ...(queueOauthClientSecret !== undefined
-          ? { queueOauthClientSecret: await this.routeSecretWrite("queueOauthClientSecret", queueOauthClientSecret) }
-          : {}),
         ...(queueExclusions !== undefined
           ? {
               queueExclusionsJson: {
@@ -951,38 +862,51 @@ export class SettingsStore {
     });
   }
 
-  // ---- YubiKey OTP sign-in (dashboard) ----
+  // ---- Web sign-in (authentik, OpenID Connect) ----
 
-  // Yubico validation-protocol client id (upgrade.yubico.com/getapikey).
-  // Blank disables the yubikey login/step-up/enrollment paths entirely.
-  yubicoClientId(): string | null {
-    return this.settings.yubicoClientId?.trim() || null;
+  authentikIssuer(): string | null {
+    return this.settings.authentikIssuer?.trim() || null;
   }
 
-  // Optional API secret (base64): signs verify requests and authenticates
-  // responses. Vault-routed like every global secret.
-  yubicoApiSecret(): string | null {
-    return this.resolveSecret(this.settings.yubicoApiSecret, "yubicoApiSecret");
+  authentikClientId(): string | null {
+    return this.settings.authentikClientId?.trim() || null;
   }
 
-  // Optional self-hosted validation server (public https verify URL).
-  // Blank = YubiCloud.
-  yubicoValidationUrl(): string | null {
-    return this.settings.yubicoValidationUrl?.trim() || null;
+  authentikClientSecret(): string | null {
+    return this.resolveSecret(this.settings.authentikClientSecret, "authentikClientSecret");
   }
 
-  async updateYubicoSettings(data: {
-    yubicoClientId?: string | null;
-    yubicoApiSecret?: string | null;
-    yubicoValidationUrl?: string | null;
+  authentikConfigured(): boolean {
+    return this.authentikIssuer() != null && this.authentikClientId() != null && this.authentikClientSecret() != null;
+  }
+
+  // The group at the provider that opens each page.
+  authentikGroups(): AuthentikGroups {
+    const pick = (v: string | null | undefined, fallback: string) => v?.trim() || fallback;
+    return {
+      support: pick(this.settings.authentikGroupSupport, DEFAULT_AUTHENTIK_GROUPS.support),
+      queue: pick(this.settings.authentikGroupQueue, DEFAULT_AUTHENTIK_GROUPS.queue),
+      admin: pick(this.settings.authentikGroupAdmin, DEFAULT_AUTHENTIK_GROUPS.admin),
+      operator: pick(this.settings.authentikGroupOperator, DEFAULT_AUTHENTIK_GROUPS.operator),
+    };
+  }
+
+  async updateAuthentik(data: {
+    authentikIssuer?: string | null;
+    authentikClientId?: string | null;
+    authentikClientSecret?: string | null;
+    authentikGroupSupport?: string;
+    authentikGroupQueue?: string;
+    authentikGroupAdmin?: string;
+    authentikGroupOperator?: string;
   }): Promise<void> {
-    const { yubicoApiSecret, ...rest } = data;
+    const { authentikClientSecret, ...rest } = data;
     this.settings = await this.prisma.botSettings.update({
       where: { id: "global" },
       data: {
         ...rest,
-        ...(yubicoApiSecret !== undefined
-          ? { yubicoApiSecret: await this.routeSecretWrite("yubicoApiSecret", yubicoApiSecret) }
+        ...(authentikClientSecret !== undefined
+          ? { authentikClientSecret: await this.routeSecretWrite("authentikClientSecret", authentikClientSecret) }
           : {}),
       },
     });

@@ -695,23 +695,8 @@ export const STATEMENTS: string[] = [
   `ALTER TABLE "billing_approvals" ADD COLUMN IF NOT EXISTS "origin" TEXT NOT NULL DEFAULT 'intercom'`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "intercomPanelAdminsJson" JSONB`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "billingActionLevelsJson" JSONB`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "panelTokenSecret" TEXT`,
-  // Stripe-panel link/session revocation epoch. Retired with the Stripe panel; the column stays.
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "panelTokenEpoch" INTEGER NOT NULL DEFAULT 0`,
-  // Admin web-panel (/config + /intercom) revocation epoch, independent of the
-  // Stripe-panel epoch above ("Revoke Admin Panel Links").
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "adminPanelEpoch" INTEGER NOT NULL DEFAULT 0`,
-  // Stripe dashboard (/dashboard): kill switch (default OFF), allowlist,
-  // independent token HMAC secret + revocation epoch.
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardEnabled" BOOLEAN NOT NULL DEFAULT false`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardAdminsJson" JSONB`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardTokenSecret" TEXT`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardEpoch" INTEGER NOT NULL DEFAULT 0`,
-  // YubiKey OTP sign-in: Yubico API client id, vault-routed API secret and an
-  // optional self-hosted validation-server URL (blank = YubiCloud).
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "yubicoClientId" TEXT`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "yubicoApiSecret" TEXT`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "yubicoValidationUrl" TEXT`,
   // Dashboard standing auth: per-admin credentials (passkeys / TOTP /
   // passphrase), DB-backed sessions (survive deploys; id = SHA-256 of the
   // cookie token) and the append-only audit trail.
@@ -1259,11 +1244,8 @@ export const STATEMENTS: string[] = [
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "ticketBlockRoleIds" TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "blockClosedAt" TIMESTAMP(3)`,
   `CREATE INDEX IF NOT EXISTS "tickets_customerId_idx" ON "tickets"("customerId")`,
-  // Intercom Queue (/queue): settings (ships OFF) and its Intercom OAuth
-  // sign-ins.
+  // Intercom Queue (/queue): settings (ships OFF) and its sign-ins.
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "queueEnabled" BOOLEAN NOT NULL DEFAULT false`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "queueOauthClientId" TEXT`,
-  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "queueOauthClientSecret" TEXT`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "queueEpoch" INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "queueFinCountsAsReply" BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "queueNotesCountAsReply" BOOLEAN NOT NULL DEFAULT false`,
@@ -1336,6 +1318,29 @@ export const STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS "support_sessions_discordUserId_idx" ON "support_sessions"("discordUserId")`,
   `CREATE INDEX IF NOT EXISTS "support_sessions_absoluteExpiresAt_idx" ON "support_sessions"("absoluteExpiresAt")`,
+  // Sign-in through the identity provider: the person's email, the refresh
+  // token (encrypted) the 5-minute re-check uses, and for /panel the role and
+  // the last verification. Rows from the former sign-ins hold an empty token
+  // and are refused. The old columns, credential tables and settings stay.
+  `ALTER TABLE "support_sessions" ADD COLUMN IF NOT EXISTS "email" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "support_sessions" ADD COLUMN IF NOT EXISTS "refreshToken" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "queue_sessions" ADD COLUMN IF NOT EXISTS "email" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "queue_sessions" ADD COLUMN IF NOT EXISTS "refreshToken" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "dashboard_sessions" ADD COLUMN IF NOT EXISTS "email" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "dashboard_sessions" ADD COLUMN IF NOT EXISTS "refreshToken" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "dashboard_sessions" ADD COLUMN IF NOT EXISTS "role" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "dashboard_sessions" ADD COLUMN IF NOT EXISTS "lastVerifiedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP`,
+  // The areas of the dashboard the person's groups open (the area switch).
+  `ALTER TABLE "support_sessions" ADD COLUMN IF NOT EXISTS "areas" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "queue_sessions" ADD COLUMN IF NOT EXISTS "areas" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "dashboard_sessions" ADD COLUMN IF NOT EXISTS "areas" TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikIssuer" TEXT`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikClientId" TEXT`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikClientSecret" TEXT`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikGroupSupport" TEXT NOT NULL DEFAULT 'App: Support Dashboard'`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikGroupQueue" TEXT NOT NULL DEFAULT 'App: Intercom Queue'`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikGroupAdmin" TEXT NOT NULL DEFAULT 'App: Support Admin'`,
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "authentikGroupOperator" TEXT NOT NULL DEFAULT 'App: Billing Operator'`,
   `CREATE TABLE IF NOT EXISTS "support_lookups" (
     "id" TEXT NOT NULL,
     "discordUserId" TEXT NOT NULL,

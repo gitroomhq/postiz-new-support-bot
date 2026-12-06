@@ -16,11 +16,10 @@ export const COLUMN_LABELS: Record<GlobalSecretColumn, string> = {
   sentryReadToken: "Sentry read token",
   sentryWebhookSecret: "Sentry webhook secret",
   influxToken: "InfluxDB token",
-  yubicoApiSecret: "Yubico API secret",
   postizApiKey: "Postiz API key",
   resendApiKey: "Resend API key",
   resendWebhookSecret: "Resend webhook signing secret",
-  queueOauthClientSecret: "Intercom Queue OAuth client secret",
+  authentikClientSecret: "authentik client secret",
 };
 
 export interface MigrateItemResult {

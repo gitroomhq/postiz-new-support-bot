@@ -30,7 +30,7 @@ export const EXPECTED_COLUMNS: Record<string, string[]> = {
   dashboard_sessions: [
     "id", "discordUserId", "adminName", "epoch", "state", "authMethod", "credentialIdUsed", "activationCode",
     "activationAttempts", "uaFirst", "ipFirst", "ipLast", "stepUpAt", "createdAt", "lastSeenAt", "absoluteExpiresAt",
-    "revokedAt",
+    "revokedAt", "email", "refreshToken", "role", "lastVerifiedAt", "areas",
   ],
   dashboard_audit_log: [
     "id", "at", "actorId", "actorName", "kind", "action", "targetId", "summary", "outcome", "ip", "sessionIdHash",
@@ -83,12 +83,12 @@ export const EXPECTED_COLUMNS: Record<string, string[]> = {
     "inactivityEnabled", "inactivityAgentWaitDays", "inactivityCustomerWaitDays", "inactivityNagsBeforeClose",
     "inactivityNagText", "inactivityAgentNoteText", "replyStateEnabled", "replyStateCustomerStateId",
     "resolveOnCloseEnabled", "resolveOnCloseStateId", "resolveOnCloseBackfilledAt", "refundMaxChargeAgeDays",
-    "agentRipMigratedAt", "intercomPanelAdminsJson", "billingActionLevelsJson", "panelTokenSecret",
-    "panelTokenEpoch", "adminPanelEpoch", "dashboardEnabled", "dashboardAdminsJson", "dashboardTokenSecret", "dashboardEpoch",
+    "agentRipMigratedAt", "intercomPanelAdminsJson", "billingActionLevelsJson", "dashboardEnabled", "dashboardEpoch",
+    "authentikIssuer", "authentikClientId", "authentikClientSecret", "authentikGroupSupport", "authentikGroupQueue",
+    "authentikGroupAdmin", "authentikGroupOperator",
     "supportDashEnabled", "supportDashEpoch", "supportDashApproval",
-    "queueEnabled", "queueOauthClientId", "queueOauthClientSecret", "queueEpoch", "queueFinCountsAsReply",
+    "queueEnabled", "queueEpoch", "queueFinCountsAsReply",
     "queueNotesCountAsReply", "queueExclusionsJson",
-    "yubicoClientId", "yubicoApiSecret", "yubicoValidationUrl",
     "slaEnabled", "slaNativeEnabled", "slaDefaultTarget", "slaAttributeName", "slaTargetsJson", "slaNoteKickEnabled", "slaNoteAdminId",
     "slaStatusAttributeName", "slaBreachTagName", "slaWarnPct", "slaNagRepeatMins", "slaNagNoteText",
     "officeHoursEnabled", "officeHoursJson",
@@ -192,13 +192,13 @@ export const EXPECTED_COLUMNS: Record<string, string[]> = {
   ],
   queue_sessions: [
     "id", "adminId", "adminName", "epoch", "uaFirst", "ipFirst", "ipLast", "createdAt", "lastSeenAt", "lastVerifiedAt",
-    "absoluteExpiresAt",
+    "absoluteExpiresAt", "email", "refreshToken", "areas",
   ],
   queue_cache: ["id", "data", "savedAt"],
   support_credentials: ["discordUserId", "name", "passwordHash", "createdAt", "updatedAt", "lastLoginAt"],
   support_sessions: [
     "id", "discordUserId", "name", "epoch", "uaFirst", "ipFirst", "ipLast", "createdAt", "lastSeenAt", "lastVerifiedAt",
-    "absoluteExpiresAt",
+    "absoluteExpiresAt", "email", "refreshToken", "areas",
   ],
   support_lookups: ["id", "discordUserId", "actorName", "customerId", "customerName", "via", "createdAt"],
   support_actions: [
