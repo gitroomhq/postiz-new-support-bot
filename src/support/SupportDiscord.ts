@@ -1,22 +1,20 @@
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type ChatInputCommandInteraction, type Client, EmbedBuilder } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type ChatInputCommandInteraction, type Client } from "discord.js";
 import type { ApprovalStore, BillingApproval } from "../bot/billing/ApprovalStore";
 import { changedFields, fieldPhrase, parseStoredDetails } from "../bot/billing/customerDetails";
-import { COLORS } from "../util/embeds";
 import { log } from "../util/logger";
-import type { SupportAuth, SupportStaffDirectory } from "./SupportAuth";
 import { SUPPORT_BASE_PATH } from "./SupportAuth";
 import type { SupportActionLog } from "./SupportStores";
 
 const dLog = log.child("support:discord");
 
-// The Discord half of the support dashboard: the /support command (a sign-in
-// code), the sign-in DM, the staff check behind every session, and the DM that
-// tells a requester what became of a request (while support actions need an
-// admin's approval).
+// The Discord half of the support dashboard: the /support command (a link to
+// the page) and the DM that tells a requester what became of a request (while
+// support actions need an admin's approval). A requester who signed in through
+// the identity provider has no Discord account to tell.
 
 export const SUPPORT_COMMAND = {
   name: "support",
-  description: "Sign in to the support dashboard (support/admin only)",
+  description: "Open the support dashboard (support/admin only)",
 };
 
 // Outcomes a requester is told about. WITHDRAWN is their own doing.
@@ -30,36 +28,22 @@ export interface SupportDiscordSettings {
   resolvedPublicBaseUrl(): string | null;
 }
 
-export class SupportDiscord implements SupportStaffDirectory {
+export class SupportDiscord {
   private client: Client | null = null;
-  private auth: SupportAuth | null = null;
   private activity: SupportActionLog | null = null;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(
     private settings: SupportDiscordSettings,
-    private approvals: ApprovalStore,
-    // Display name of a staff member (Administrator or a support tier role),
-    // null when not staff; throws when Discord cannot be asked.
-    private staffLookup: (discordUserId: string) => Promise<{ name: string } | null>
+    private approvals: ApprovalStore
   ) {}
 
   bindClient(client: Client): void {
     this.client = client;
   }
 
-  bindAuth(auth: SupportAuth): void {
-    this.auth = auth;
-  }
-
   bindActivity(activity: SupportActionLog): void {
     this.activity = activity;
-  }
-
-  // ---- SupportStaffDirectory ----
-
-  staff(discordUserId: string): Promise<{ name: string } | null> {
-    return this.staffLookup(discordUserId);
   }
 
   async dm(discordUserId: string, text: string): Promise<boolean> {
@@ -77,25 +61,20 @@ export class SupportDiscord implements SupportStaffDirectory {
   // ---- /support (the caller already checked support role or admin) ----
 
   async handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
-    if (!this.settings.supportDashEnabled() || !this.auth) {
+    if (!this.settings.supportDashEnabled()) {
       await interaction.reply({ content: "The support dashboard is switched off.", flags: 64 });
       return;
     }
-    const member = interaction.member;
-    const name =
-      (member && "displayName" in member && typeof member.displayName === "string" ? member.displayName : null) ??
-      interaction.user.globalName ??
-      interaction.user.username;
-    const { code, minutes } = this.auth.issueCode(interaction.user.id, name);
-    const embed = new EmbedBuilder()
-      .setColor(COLORS.brand)
-      .setTitle("Support dashboard sign-in")
-      .setDescription(`Enter this code on the support dashboard:\n**\`${code}\`**\nIt works once, for ${minutes} minutes.`);
     const url = this.pageUrl();
-    const components = url
-      ? [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(url).setLabel("Open support dashboard"))]
-      : [];
-    await interaction.reply({ embeds: [embed], components, flags: 64 });
+    if (!url) {
+      await interaction.reply({ content: "The public URL is not set (`/config` → Billing → Webhooks).", flags: 64 });
+      return;
+    }
+    await interaction.reply({
+      content: "Sign in with your Postiz account.",
+      components: [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(url).setLabel("Open support dashboard"))],
+      flags: 64,
+    });
   }
 
   // ---- outcome DMs ----
@@ -133,6 +112,8 @@ export class SupportDiscord implements SupportStaffDirectory {
 
   private async tell(row: BillingApproval): Promise<void> {
     if (!(await this.approvals.claimNotify(row.id))) return;
+    // Only a Discord account can be told by DM.
+    if (!/^\d{15,21}$/.test(row.requestedById)) return;
     const entry = await this.activity?.byApproval(row.id).catch(() => null);
     await this.activity?.settle(row.requestedById).catch(() => undefined);
     if (!(await this.dm(row.requestedById, outcomeMessage(row, this.pageUrl(), entry?.summary ?? null)))) await this.approvals.releaseNotify(row.id);

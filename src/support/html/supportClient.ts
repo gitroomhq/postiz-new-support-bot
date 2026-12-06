@@ -351,77 +351,31 @@ D.bindTheme = function () {
   });
 };
 
-// ---- sign-in: Discord code, DM code, password ----
-D.login = { step: "code", pending: null, hasPassword: true, name: "", busy: false };
-D.showLogin = function (step, extra) {
+// ---- sign-in screen ----
+// The server redirects a refused sign-in to /support?e=<code>; the text is
+// fixed here, nothing from the URL is shown.
+D.LOGIN_ERRORS = {
+  denied: "Sign-in was cancelled.",
+  expired: "That sign-in link expired or was already used. Try again.",
+  config: "Sign-in is not set up yet. An admin finishes it in /config.",
+  error: "The sign-in did not complete. Try again in a minute.",
+  unverified: "Your account's email address is not verified.",
+  group: "Your account is not allowed to open the support dashboard."
+};
+D.showLogin = function (j) {
+  if (areaArrival("support", false, !!(j && j.ready))) return;
   D.q("app").hidden = true; D.q("expired").hidden = true;
   D.q("login").hidden = false;
-  D.login.step = step;
-  if (step === "code") D.login.pending = null;
-  var title = D.q("loginTitle"), hint = D.q("loginHint");
-  var codeWrap = D.q("codeWrap"), codeIn = D.q("codeIn"), codeLabel = D.q("codeLabel");
-  var pwWrap = D.q("pwWrap"), pw2Wrap = D.q("pw2Wrap"), rule = D.q("pwRule"), go = D.q("loginGo");
-  codeWrap.hidden = step === "password";
-  pwWrap.hidden = step !== "password";
-  pw2Wrap.hidden = !(step === "password" && !D.login.hasPassword);
-  rule.hidden = pw2Wrap.hidden;
-  codeIn.value = ""; D.q("pwIn").value = ""; D.q("pw2In").value = "";
-  if (step === "code") {
-    title.textContent = "Support";
-    hint.textContent = "Enter the code from /support in Discord.";
-    codeLabel.textContent = "Code";
-    go.textContent = "Continue";
-  } else if (step === "dm") {
-    title.textContent = "Check your Discord DMs";
-    hint.textContent = "The bot sent you a second code.";
-    codeLabel.textContent = "Code from DM";
-    go.textContent = "Continue";
-  } else {
-    title.textContent = D.login.hasPassword ? "Password" : "Choose a password";
-    hint.textContent = D.login.hasPassword ? D.login.name : "";
-    D.q("pwIn").autocomplete = D.login.hasPassword ? "current-password" : "new-password";
-    go.textContent = "Sign in";
-  }
-  hint.hidden = !hint.textContent;
+  var code = "";
+  var m = /(?:^|[?&])e=([a-z]+)/.exec(location.search || "");
+  if (m) code = m[1];
   var err = D.q("loginErr");
-  err.textContent = (extra && extra.error) || ""; err.hidden = !err.textContent;
-  (step === "password" ? D.q("pwIn") : codeIn).focus();
-};
-
-D.loginSubmit = function () {
-  if (D.login.busy) return;
-  var step = D.login.step, endpoint, body;
-  if (step === "code") { endpoint = "login-code"; body = { code: D.q("codeIn").value }; }
-  else if (step === "dm") { endpoint = "login-dm"; body = { pending: D.login.pending, code: D.q("codeIn").value }; }
-  else { endpoint = "login-password"; body = { pending: D.login.pending, password: D.q("pwIn").value, repeat: D.q("pw2In").value }; }
-  var err = D.q("loginErr");
-  D.login.busy = true;
-  D.q("loginGo").disabled = true;
-  D.api(endpoint, body).then(function (res) {
-    D.login.busy = false;
-    D.q("loginGo").disabled = false;
-    var j = res.j || {};
-    if (!j.ok) {
-      if (j.restart) { D.showLogin("code", { error: j.error }); return; }
-      err.textContent = j.error || "Sign-in failed. Try again."; err.hidden = false;
-      return;
-    }
-    if (j.step === "dm") { D.login.pending = j.pending; D.showLogin("dm"); return; }
-    if (j.step === "password") { D.login.hasPassword = !!j.hasPassword; D.login.name = j.name || ""; D.showLogin("password"); return; }
-    D.login.pending = null;
-    D.startApp();
-  }).catch(function () {
-    D.login.busy = false;
-    D.q("loginGo").disabled = false;
-    err.textContent = "Could not reach the server. Try again."; err.hidden = false;
-  });
-};
-
-D.bindLogin = function () {
-  D.q("loginGo").addEventListener("click", D.loginSubmit);
-  ["codeIn", "pwIn", "pw2In"].forEach(function (id) {
-    D.q(id).addEventListener("keydown", function (e) { if (e.key === "Enter") D.loginSubmit(); });
-  });
+  var msg = D.LOGIN_ERRORS[code] || "";
+  err.textContent = msg; err.hidden = !msg;
+  if (m) { try { history.replaceState({}, "", location.pathname); } catch (e) {} }
+  var ready = !!(j && j.ready);
+  D.q("loginGo").hidden = !ready;
+  D.q("loginNotReady").hidden = ready || code === "config";
 };
 
 // ---- boot ----
@@ -444,14 +398,13 @@ D.startApp = function () {
 D.boot = function () {
   D.api("status", {}).then(function (res) {
     var j = res.j || {};
-    if (j.state === "active") { D.startApp(); return; }
-    if (j.state === "login") { D.showLogin("code"); return; }
+    if (j.state === "active") { if (areaArrival("support", true)) return; mountAreaSwitch(j.areas); D.startApp(); return; }
+    if (j.state === "login") { D.showLogin(j); return; }
     D.showExpired();
   }).catch(function () { setTimeout(D.boot, 5000); });
 };
 
 document.getElementById("expiredReload").addEventListener("click", function () { location.href = D.BASE; });
 D.bindTheme();
-D.bindLogin();
 D.boot();
 `;

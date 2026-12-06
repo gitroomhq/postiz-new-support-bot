@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { MountedPanelRoute, PanelRequestMeta } from "../server/panelMount";
 import { log } from "../util/logger";
+import type { AreaMenus } from "../auth/oidc/areas";
 import type { SupportAuth } from "./SupportAuth";
 import type { SupportViews } from "./supportViews";
 import type { SupportViewRequest } from "./contract";
@@ -17,15 +18,18 @@ export interface SupportPanelSettings {
 
 // The support dashboard's web surface: GET /support (shell) + POST
 // /support/api/:endpoint on the shared panelMount transport (per-IP throttle,
-// CSP nonce, CSRF belts). The sign-in endpoints work without a session; every
-// other endpoint needs one.
+// CSP nonce, CSRF belts). Every endpoint but the status poll needs a session;
+// signing in is the shared /auth/start route.
 export class SupportPanel implements MountedPanelRoute {
   private rate = new Map<string, number[]>();
 
   constructor(
     private settings: SupportPanelSettings,
     private auth: SupportAuth,
-    private views: SupportViews
+    private views: SupportViews,
+    // Is the web sign-in set up (/config → Sign-in)?
+    private signInReady: () => boolean,
+    private areaMenus?: AreaMenus
   ) {}
 
   async page(): Promise<{ html: string; nonce: string } | { status: number; message: string }> {
@@ -38,18 +42,15 @@ export class SupportPanel implements MountedPanelRoute {
     if (!this.settings.supportDashEnabled()) return { status: 404, json: { error: "not_found" } };
     const request = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
     try {
-      const login = await this.auth.publicEndpoint(endpoint, request, { ip: meta?.ip, ua: meta?.ua });
-      if (login) return login;
-
       const actor = await this.auth.authenticate(sessionId, { ip: meta?.ip });
       if (!actor) {
-        if (endpoint === "status") return { status: 200, json: { state: "login" } };
+        if (endpoint === "status") return { status: 200, json: { state: "login", ready: this.signInReady() } };
         return { status: 200, json: { state: "expired", error: "expired" } };
       }
       if (!this.allow(actor.id)) return { status: 429, json: { error: "rate limited" } };
       switch (endpoint) {
         case "status":
-          return { status: 200, json: { state: "active", name: actor.name } };
+          return { status: 200, json: { state: "active", name: actor.name, areas: (await this.areaMenus?.forSession(actor.areas, "support")) ?? null } };
         case "view": {
           const req = viewRequest(request);
           if (!req) return { status: 400, json: { error: "bad request" } };
