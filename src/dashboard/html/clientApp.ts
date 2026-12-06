@@ -380,28 +380,19 @@ D.ID_ROUTES = [
   { re: /^(dp|du)_[A-Za-z0-9]+$/, page: "disputes.detail" }
 ];
 
-// ---- activation poll + boot ----
+// ---- status poll + boot ----
 D.pollTimer = null;
 D.poll = function () {
-  D.api("activation-status", {}).then(function (res) {
+  D.api("status", {}).then(function (res) {
     var j = res.j;
     if (res.status === 401) { D.showExpired(); return; }
     if (!j) return;
-    if (j.state === "login") {
-      // No session: standing sign-in.
-      D.showLogin(j);
-      return;
-    }
-    if (j.state === "locked") {
-      D.q("login").hidden = true;
-      D.q("lock").hidden = false; D.q("app").hidden = true;
-      if (j.activationCode) D.q("lockcode").textContent = j.activationCode;
-      D.pollTimer = setTimeout(D.poll, 3000);
-      return;
-    }
+    if (j.state === "login") { D.showLogin(j); return; }
     if (j.state === "active") {
+      if (areaArrival("panel", true)) return;
       D.q("login").hidden = true;
-      D.q("lock").hidden = true; D.q("app").hidden = false;
+      D.q("app").hidden = false;
+      mountAreaSwitch(j.areas);
       D.startApp();
       return;
     }
@@ -435,21 +426,6 @@ D.bindTheme = function () {
       else localStorage.removeItem(D.THEME_KEY);
     } catch (e) {}
     D.applyTheme(next);
-  });
-};
-
-// Activation code: click to copy (pastes straight into the Discord modal).
-D.bindLockCode = function () {
-  var codeEl = D.q("lockcode");
-  codeEl.addEventListener("click", function () {
-    var code = codeEl.textContent || "";
-    if (!code || code.indexOf("•") >= 0) return;
-    var done = function () {
-      codeEl.classList.add("copied");
-      setTimeout(function () { codeEl.classList.remove("copied"); }, 1200);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(code).then(done, function () {});
-    else done();
   });
 };
 
@@ -506,7 +482,5 @@ D.startApp = function () {
 };
 
 D.bindTheme();
-D.bindLogin();
-D.bindLockCode();
 D.poll();
 `;

@@ -1,3 +1,4 @@
+import type { AreaMenus } from "../auth/oidc/areas";
 import { randomBytes } from "node:crypto";
 import { SettingsStore } from "../config/SettingsStore";
 import { MountedPanelRoute, PanelRequestMeta } from "../server/panelMount";
@@ -9,7 +10,6 @@ import type { GlobalSearch } from "./search/GlobalSearch";
 import type { HomeMetrics } from "./metrics/HomeMetrics";
 import {
   ActionResult,
-  ActivationStatusResponse,
   AttentionItem,
   NavBadgesResponse,
   NavItem,
@@ -77,7 +77,7 @@ export class Dashboard implements MountedPanelRoute {
   // Hover peek cache (searchCountCache idiom): per-Dashboard, 30s TTL. Null
   // values cache too so a missing object can't be hammered by re-hovers.
   private peekCache = new Map<string, { at: number; value: PeekResponse | null }>();
-  private buildCtxDeps: Omit<DashboardCtx, "actor" | "audit" | "reverse" | "security">;
+  private buildCtxDeps: Omit<DashboardCtx, "actor" | "audit" | "security">;
   private search?: GlobalSearch;
   private metrics?: HomeMetrics;
 
@@ -85,61 +85,38 @@ export class Dashboard implements MountedPanelRoute {
     private settings: SettingsStore,
     private auth: DashboardAuthProvider,
     private modules: DashboardSectionModule[],
-    deps: Omit<DashboardCtx, "actor" | "audit" | "reverse" | "security"> & { search?: GlobalSearch; metrics?: HomeMetrics },
-    private auditFn?: DashboardAuditFn
+    deps: Omit<DashboardCtx, "actor" | "audit" | "security"> & { search?: GlobalSearch; metrics?: HomeMetrics },
+    private signInReady: () => boolean,
+    private auditFn?: DashboardAuditFn,
+    private areaMenus?: AreaMenus
   ) {
     this.buildCtxDeps = deps;
     this.search = deps.search;
     this.metrics = deps.metrics;
   }
 
-  // GET /billing — kill switch, then auth-provider entry (cookie resume,
-  // break-glass token exchange, or login mode), then the shell. Nothing
-  // session-specific is baked into the HTML except the CSP nonce.
-  async page(
-    token: string,
-    cookie: string,
-    meta?: PanelRequestMeta
-  ): Promise<{ html: string; nonce: string; sessionCookie?: string } | { status: number; message: string }> {
+  // GET /panel: kill switch, then the shell. Nothing session-specific is baked
+  // into the HTML except the CSP nonce; the page asks `status` whether to show
+  // the sign-in screen.
+  async page(): Promise<{ html: string; nonce: string } | { status: number; message: string }> {
     if (!this.settings.dashboardEnabled()) return { status: 404, message: "Not found" };
-    const entered = await this.auth.enter({ token, cookie, ip: meta?.ip, ua: meta?.ua });
-    if (entered.kind === "reject") return { status: entered.status, message: entered.message };
     const nonce = randomBytes(16).toString("base64");
-    return {
-      html: renderDashboardShell({ nonce }),
-      nonce,
-      ...(entered.sessionCookie ? { sessionCookie: entered.sessionCookie } : {}),
-    };
+    return { html: renderDashboardShell({ nonce }), nonce };
   }
 
   // POST /panel/api/:endpoint, cookie-authenticated (panelMount already
-  // enforced the CSRF belts). Without a session, only the login-ceremony
-  // endpoints (auth-*) and the pre-login activation-status poll work; with a
-  // LOCKED session only activation-status; everything else needs ACTIVE.
+  // enforced the CSRF belts). Without a session only the status poll answers.
   async api(
     endpoint: string,
     sessionId: string,
     body: unknown,
     meta?: PanelRequestMeta
-  ): Promise<{ status: number; json: object; setCookie?: string }> {
+  ): Promise<{ status: number; json: object }> {
     if (!this.settings.dashboardEnabled()) return { status: 404, json: { error: "not_found" } };
-    const requestMeta = { ip: meta?.ip, ua: meta?.ua };
-    const auth = await this.auth.authenticate(sessionId, requestMeta);
+    const auth = await this.auth.authenticate(sessionId, { ip: meta?.ip });
     if (!auth) {
-      // Session-less: the login ceremony + login-mode activation-status.
-      if (endpoint === "activation-status" || endpoint.startsWith("auth-")) {
-        if (!this.allow(`anon:${meta?.ip ?? "unknown"}`)) return { status: 429, json: { error: "rate limited" } };
-        try {
-          const handled = await this.auth.publicEndpoint(endpoint, body, requestMeta);
-          if (handled) return handled;
-        } catch (e) {
-          dashLog.warn("dashboard auth endpoint error", {
-            "dashboard.endpoint": endpoint,
-            "error.message": e instanceof Error ? e.message : String(e),
-          });
-          return { status: 200, json: { ok: false, error: "Internal error. Check the bot logs." } };
-        }
-      }
+      if (!this.allow(`anon:${meta?.ip ?? "unknown"}`)) return { status: 429, json: { error: "rate limited" } };
+      if (endpoint === "status") return { status: 200, json: { state: "login", ready: this.signInReady() } };
       return { status: 200, json: { state: "expired", error: "expired" } };
     }
     if (!this.allow(`api:${auth.actor.id}`)) return { status: 429, json: { error: "rate limited" } };
@@ -147,26 +124,9 @@ export class Dashboard implements MountedPanelRoute {
     if (typeof request !== "object" || Array.isArray(request)) return { status: 400, json: { error: "bad request" } };
 
     try {
-      // Session-bound auth endpoints (step-up, passkey registration) work
-      // while ACTIVE only — a locked session must finish activation first.
-      if (endpoint.startsWith("auth-")) {
-        if (auth.state !== "active") return { status: 403, json: { error: "locked" } };
-        const handled = await this.auth.sessionEndpoint(endpoint, auth, body, requestMeta);
-        if (handled) return handled;
-        return { status: 404, json: { error: "unknown endpoint" } };
+      if (endpoint === "status") {
+        return { status: 200, json: { state: "active", adminName: auth.actor.name, areas: (await this.areaMenus?.forSession(auth.actor.areas, "panel")) ?? null } };
       }
-
-      if (endpoint === "activation-status") {
-        const json: ActivationStatusResponse = {
-          state: auth.state,
-          adminName: auth.actor.name,
-          ...(auth.state === "locked" && auth.activationCode ? { activationCode: auth.activationCode } : {}),
-        };
-        return { status: 200, json };
-      }
-
-      // Everything below requires activation.
-      if (auth.state !== "active") return { status: 403, json: { error: "locked" } };
 
       switch (endpoint) {
         case "view": {
@@ -251,23 +211,18 @@ export class Dashboard implements MountedPanelRoute {
             const page = typeof request.page === "string" ? request.page.slice(0, 64) : "";
             const module = this.modules.find((m) => m.action && m.ownsPage(page));
             if (!module?.action) return { status: 404, json: { ok: false, error: "Unknown action." } };
-            let reverseSatisfied = false;
-            if (typeof request.reverseCode === "string" && request.reverseCode) {
-              reverseSatisfied = auth.consumeReverse(request.reverseCode);
-            }
-            const ctx = this.ctxFor(auth, { satisfied: reverseSatisfied });
+            const ctx = this.ctxFor(auth);
             const result: ActionResult = await module.action(ctx, {
               key,
               params: this.obj(request.params),
               confirmWord: typeof request.confirmWord === "string" ? request.confirmWord : undefined,
-              reverseCode: typeof request.reverseCode === "string" ? request.reverseCode : undefined,
             });
             return { status: 200, json: result };
           }
           return { status: 200, json: await this.registryAction(auth, key, request) };
         }
         case "logout": {
-          auth.logout();
+          await auth.logout();
           return { status: 200, json: { ok: true } };
         }
         default:
@@ -285,7 +240,7 @@ export class Dashboard implements MountedPanelRoute {
   }
 
   // Registry billing action via the gateway (money movement). The ceremony
-  // belts run HERE, server-side: T1 typed-CONFIRM, T2 fresh-factor — the
+  // belts run HERE, server-side: T1 typed-CONFIRM, T2 fresh sign-in — the
   // client modal already asked, but the client is hostile.
   private async registryAction(auth: DashboardAuthResult, key: string, request: Record<string, unknown>): Promise<ActionResult> {
     const def = actionByKey(key);
@@ -355,12 +310,11 @@ export class Dashboard implements MountedPanelRoute {
     return nav;
   }
 
-  private ctxFor(auth: DashboardAuthResult, reverse?: { satisfied: boolean }): DashboardCtx {
+  private ctxFor(auth: DashboardAuthResult): DashboardCtx {
     const actor = auth.actor;
     return {
       ...this.buildCtxDeps,
       actor,
-      reverse,
       security: {
         sessionIdHash: auth.sessionIdHash,
         authMethod: auth.authMethod,

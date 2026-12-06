@@ -26,7 +26,7 @@ D.api = function (endpoint, body, signal) {
 };
 
 D.showExpired = function () {
-  D.q("app").hidden = true; D.q("lock").hidden = true; D.q("expired").hidden = false;
+  D.q("app").hidden = true; D.q("expired").hidden = false;
 };
 
 D.handle = function (res) {

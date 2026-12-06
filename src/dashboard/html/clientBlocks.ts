@@ -142,29 +142,8 @@ D.renderBlocks = function (container, blocks) {
     else if (b.type === "timeline") container.appendChild(D.renderTimeline(b));
     else if (b.type === "notice") container.appendChild(D.renderNotice(b));
     else if (b.type === "empty") container.appendChild(D.renderEmpty(b));
-    else if (b.type === "qr") container.appendChild(D.renderQr(b));
     else if (b.type === "evidence") container.appendChild(D.renderEvidence(b));
   });
-};
-
-D.renderQr = function (b) {
-  var box = D.el("div", "section qrbox");
-  var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 " + b.size + " " + b.size);
-  svg.setAttribute("role", "img");
-  // Literal black-on-white regardless of theme: scanners need contrast.
-  var bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-  bg.setAttribute("width", String(b.size));
-  bg.setAttribute("height", String(b.size));
-  bg.setAttribute("fill", "#ffffff");
-  svg.appendChild(bg);
-  var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("d", b.path);
-  path.setAttribute("fill", "#000000");
-  svg.appendChild(path);
-  box.appendChild(svg);
-  if (b.caption) box.appendChild(D.el("p", "note", b.caption));
-  return box;
 };
 
 // Stripe tab row: quiet labels, 2px accent underline on the active one. A tab

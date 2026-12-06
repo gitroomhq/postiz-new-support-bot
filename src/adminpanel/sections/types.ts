@@ -1,13 +1,15 @@
 import { SettingsStore } from "../../config/SettingsStore";
 import { GuildSnapshotProvider } from "../guildSnapshot";
-import { AdminPanelGroup } from "../AdminPanelTokens";
 import { ActionResult, Opt, SaveResult, Section } from "../renderer/contract";
 
-// The identity the mutation is attributed to — snapshotted from the session
-// (which was stamped at mint), never taken from the request body.
+// The admin panel's sections group.
+export type AdminPanelGroup = "config" | "intercom";
+
+// The identity the mutation is attributed to, snapshotted from the session
+// (which was stamped at sign-in), never taken from the request body.
 export interface AdminActor {
-  id: string; // Discord user id
-  name: string; // display name
+  id: string; // sign-in subject at the identity provider
+  name: string; // the verified email
   guildId: string;
 }
 
@@ -20,11 +22,6 @@ export interface AdminHubContext {
   guild: GuildSnapshotProvider;
   actor: AdminActor;
   audit(change: string): Promise<void>;
-  // For destructive (reverseConfirm) actions: whether a valid Discord→web
-  // reverse code was consumed on THIS request. A module's action handler must
-  // return { needsReverse: true } when its action is destructive and this is
-  // false. Undefined on non-action requests.
-  reverse?: { satisfied: boolean };
 }
 
 export interface SaveRequest {

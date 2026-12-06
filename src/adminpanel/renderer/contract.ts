@@ -144,7 +144,6 @@ export interface ActionButton {
   label: string;
   style?: "primary" | "secondary" | "danger";
   dangerous?: boolean; // requires a typed CONFIRM in the web modal
-  reverseConfirm?: boolean; // ALSO requires the Discord→web reverse code ("force both")
   inputs?: FieldDescriptor[]; // collected in the web modal before dispatch (no 5-input cap)
   params?: Record<string, unknown>;
   summary?: string;
@@ -190,6 +189,5 @@ export interface ActionResult {
   text?: string;
   error?: string;
   fieldErrors?: Record<string, string>;
-  needsReverse?: boolean; // destructive reverseConfirm gate not yet satisfied
   view?: HubView;
 }

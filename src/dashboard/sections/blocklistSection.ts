@@ -123,7 +123,7 @@ async function list(ctx: DashboardCtx, cursor: string | null): Promise<SectionPa
       ],
       params: {},
       summary:
-        "Blocks the customer id + their email on the Radar value lists AND the local blocklist (self-service refunds denied, panels flagged). Requires a fresh factor (passkey/TOTP).",
+        "Blocks the customer id + their email on the Radar value lists AND the local blocklist (self-service refunds denied, panels flagged). Needs a recent sign-in.",
     }),
     {
       key: "section:blocklist.add",

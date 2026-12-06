@@ -7,8 +7,8 @@ import { amount, badgeCell, dateCell, idCell, money, sentence, text } from "./ce
 // Balances: account balance buckets, the payout ledger (paginated) and recent
 // balance transactions (fees/refunds/charges), plus a payout detail page with
 // the transactions that composed it. Payout WRITES: create lives on
-// the Payments → Payouts tab; cancel (pending, T2 fresh-factor) and reverse
-// (paid, T3 Discord reverse-code) live here on the detail page.
+// the Payments → Payouts tab; cancel (pending, T2 fresh sign-in) and reverse
+// (paid, T3 typed CONFIRM and a recent sign-in) live here on the detail page.
 
 const PAGE_SIZE = 25;
 
@@ -114,10 +114,10 @@ export function makeBalancesSection(): DashboardSectionModule {
           return { ok: true, text: `Payout ${id} canceled. The funds return to the available balance.` };
         }
         // T3 — reverse a PAID payout (debits the destination bank account).
-        // Typed CONFIRM plus the Discord reverse code.
+        // Typed CONFIRM plus a fresh sign-in.
         case "section:balances.payout_reverse": {
           if (!confirmed) return { ok: false, error: "Type CONFIRM to run this action." };
-          if (!ctx.reverse?.satisfied) return { ok: false, needsReverse: true };
+          if (!ctx.security.stepUpFresh()) return { ok: false, needsStepUp: true };
           const payout = await ctx.stripe.getPayout(id).catch(() => null);
           if (!payout) return { ok: false, error: "This payout does not exist." };
           if (payout.status !== "paid") {
@@ -331,10 +331,10 @@ async function payoutDetail(ctx: DashboardCtx, id: string): Promise<SectionPage>
       label: "Reverse payout",
       style: "danger",
       dangerous: true,
-      reverseConfirm: true,
       params: { id: payout.id },
       summary:
-        "Debits the destination bank account to pull this payout back (US/CA bank accounts only). Requires the Discord reverse code.",
+        "Debits the destination bank account to pull this payout back (US/CA bank accounts only). Needs a recent sign-in.",
+      stepUp: true,
     });
   }
   actions.push(

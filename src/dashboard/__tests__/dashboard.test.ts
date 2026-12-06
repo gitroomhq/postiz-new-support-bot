@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import type Stripe from "stripe";
-import { DashboardTokens } from "../DashboardTokens";
 import { DashboardAuthProvider, DashboardAuthResult } from "../DashboardAuth";
 import { Dashboard } from "../Dashboard";
 import { DashboardActionGateway } from "../DashboardActions";
@@ -33,7 +31,6 @@ import type { ApprovalStore, BillingApproval } from "../../bot/billing/ApprovalS
 import type { SessionStore } from "../../auth/SessionStore";
 import type { SettingsStore as SettingsStoreType } from "../../config/SettingsStore";
 import type { BlockStore } from "../../bot/billing/BlockStore";
-import type { CredentialStore } from "../auth/CredentialStore";
 import type { DashboardDbSessions } from "../auth/DashboardDbSessions";
 import type { DashboardAudit } from "../auth/DashboardAudit";
 import { Block, EvidenceBlock, HeaderBlock, KeyValueBlock, NoticeBlock, StatsBlock, TableBlock, TabsBlock, TimelineBlock } from "../renderer/contract";
@@ -47,127 +44,23 @@ import { clientCharts } from "../html/clientCharts";
 import { clientEvidence } from "../html/clientEvidence";
 import { clientLogin } from "../html/clientLogin";
 import { clientApp } from "../html/clientApp";
-import { hashPassphrase, verifyPassphrase, MIN_PASSPHRASE_LENGTH } from "../auth/passphrase";
-import { base32Decode, base32Encode, currentStep, newTotpSecret, otpauthUri, totpCode, verifyTotp } from "../auth/totp";
-import { ChallengeStore } from "../auth/webauthnSupport";
 import type { SettingsStore } from "../../config/SettingsStore";
 import type { StripeClient } from "../../bot/StripeClient";
 
-const SECRET = "dash-secret-0123456789abcdef";
-
-// Fake SettingsStore covering exactly the surface the token layer touches.
-function fakeSettings(overrides: { epoch?: number; baseUrl?: string | null; enabled?: boolean } = {}) {
-  let epoch = overrides.epoch ?? 0;
+// Fake SettingsStore covering exactly the surface the Dashboard transport touches.
+function fakeSettings(overrides: { enabled?: boolean } = {}) {
   let enabled = overrides.enabled ?? true;
   return {
     store: {
-      ensureDashboardTokenSecret: async () => SECRET,
-      dashboardTokenSecret: () => SECRET,
-      dashboardEpoch: () => epoch,
+      dashboardEpoch: () => 0,
       dashboardEnabled: () => enabled,
-      resolvedPublicBaseUrl: () => (overrides.baseUrl === undefined ? "https://bot.example.com" : overrides.baseUrl),
+      resolvedPublicBaseUrl: () => "https://bot.example.com",
     } as unknown as SettingsStore,
-    bumpEpoch: () => {
-      epoch += 1;
-    },
     disable: () => {
       enabled = false;
     },
   };
 }
-
-const MINT = { kind: "open" as const, userId: "42", adminName: "Ada" };
-
-test("d1 mint → verify round-trip; kind separation; epoch revocation", async () => {
-  const fake = fakeSettings();
-  const tokens = new DashboardTokens(fake.store);
-  const token = await tokens.mint(MINT);
-  assert.ok(token.startsWith("d1."));
-  const payload = tokens.verify(token, "open");
-  assert.ok(payload);
-  assert.equal(payload!.sub, "42");
-  assert.equal(payload!.k, "open");
-  // An "open" token can never verify as an "enroll" token.
-  assert.equal(tokens.verify(token, "enroll"), null);
-  fake.bumpEpoch();
-  assert.equal(tokens.verify(token, "open"), null);
-});
-
-test("d1 tampering + wrong version + expiry are rejected", async () => {
-  const fake = fakeSettings();
-  const tokens = new DashboardTokens(fake.store);
-  const token = await tokens.mint(MINT);
-  const [version, body, mac] = token.split(".");
-  assert.equal(tokens.verify(`a1.${body}.${mac}`, "open"), null); // admin-panel version tag
-  const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
-  payload.sub = "999";
-  const forged = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  assert.equal(tokens.verify(`${version}.${forged}.${mac}`, "open"), null);
-  // expiry (re-signed with the real secret so ONLY exp differs)
-  payload.sub = "42";
-  payload.exp = Date.now() - 1000;
-  const expiredBody = `${version}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}`;
-  const expiredMac = createHmac("sha256", SECRET).update(expiredBody).digest("hex");
-  assert.equal(tokens.verify(`${expiredBody}.${expiredMac}`, "open"), null);
-});
-
-test("minting refuses a non-https public base URL (localhost allowed)", async () => {
-  const insecure = new DashboardTokens(fakeSettings({ baseUrl: "http://bot.example.com" }).store);
-  await assert.rejects(() => insecure.mint(MINT), /https/);
-  const local = new DashboardTokens(fakeSettings({ baseUrl: "http://localhost:3000" }).store);
-  assert.ok(await local.mint(MINT));
-});
-
-// ---- auth primitives ----
-
-test("passphrase: hash → verify round trip; wrong pass and null stored fail; format is self-describing", () => {
-  const stored = hashPassphrase("correct horse battery");
-  assert.match(stored, /^scrypt:N=32768,r=8,p=1:/);
-  assert.equal(verifyPassphrase("correct horse battery", stored), true);
-  assert.equal(verifyPassphrase("wrong", stored), false);
-  // Anti-oracle: null/garbage stored still runs and returns false.
-  assert.equal(verifyPassphrase("anything", null), false);
-  assert.equal(verifyPassphrase("anything", "garbage"), false);
-  assert.ok(MIN_PASSPHRASE_LENGTH >= 12);
-});
-
-test("totp: RFC round trip, ±1 window, replay guard, base32, otpauth uri", () => {
-  const secret = newTotpSecret();
-  assert.equal(secret.length, 20);
-  const now = Date.now();
-  const step = currentStep(now);
-  const code = totpCode(secret, step);
-  assert.match(code, /^\d{6}$/);
-  // current + adjacent steps verify; two steps off fails
-  assert.deepEqual(verifyTotp(secret, code, null, now), { ok: true, step });
-  const prev = totpCode(secret, step - 1);
-  assert.equal(verifyTotp(secret, prev, null, now).ok, true);
-  const old = totpCode(secret, step - 2);
-  assert.equal(verifyTotp(secret, old, null, now).ok, false);
-  // replay guard: the accepted step can't be used again
-  assert.equal(verifyTotp(secret, code, step, now).ok, false);
-  // base32 round trip
-  const b32 = base32Encode(secret);
-  assert.deepEqual(base32Decode(b32), secret);
-  // uri carries the secret + issuer
-  const uri = otpauthUri("Ada", "Billing dashboard", secret);
-  assert.ok(uri.startsWith("otpauth://totp/"));
-  assert.ok(uri.includes(b32));
-});
-
-test("totp: RFC 6238 SHA-1 test vector (secret '12345678901234567890', T=59s → 94287082 → 6-digit 287082)", () => {
-  const secret = Buffer.from("12345678901234567890", "ascii");
-  // RFC 6238 vector time 59s → step 1.
-  assert.equal(totpCode(secret, 1), "287082");
-});
-
-test("webauthn challenge store: single-use, unknown rejected", () => {
-  const store = new ChallengeStore();
-  store.remember("chal-1");
-  assert.equal(store.consume("chal-1"), true);
-  assert.equal(store.consume("chal-1"), false); // replay
-  assert.equal(store.consume("never-seen"), false);
-});
 
 // ---- Dashboard.api dispatch over a fake provider ----
 
@@ -179,96 +72,67 @@ function fakeSection(): DashboardSectionModule {
   };
 }
 
-function fakeAuthResult(state: "locked" | "active", overrides: Partial<DashboardAuthResult> = {}): DashboardAuthResult {
+function fakeAuthResult(overrides: Partial<DashboardAuthResult> = {}): DashboardAuthResult {
   return {
-    actor: { id: "42", name: "Ada", role: "admin", isAdmin: true },
-    state,
-    ...(state === "locked" ? { activationCode: "AAAA-BBBB" } : {}),
+    actor: { id: "42", name: "ada@example.test", role: "admin", isAdmin: true, areas: [] },
     sessionIdHash: "hash-1",
-    authMethod: "passkey",
+    authMethod: "authentik",
     stepUpFresh: () => false,
-    consumeReverse: () => false,
     logout: async () => {},
     ...overrides,
   };
 }
 
-function makeDashboard(fake: ReturnType<typeof fakeSettings>, provider: DashboardAuthProvider) {
+function makeDashboard(fake: ReturnType<typeof fakeSettings>, provider: DashboardAuthProvider, signInReady = () => true) {
   const stripe = { isTestMode: () => true } as unknown as StripeClient;
-  return new Dashboard(fake.store, provider, [fakeSection()], {
-    stripe,
-    settings: fake.store,
-    stores: {} as never,
-    billing: {} as never,
-  });
+  return new Dashboard(
+    fake.store,
+    provider,
+    [fakeSection()],
+    {
+      stripe,
+      settings: fake.store,
+      stores: {} as never,
+      billing: {} as never,
+    },
+    signInReady
+  );
 }
 
-test("api: no session → login-mode activation-status + auth-* routing; anything else expired", async () => {
+test("api: without a session only the status poll answers, with whether sign-in is set up; anything else is expired", async () => {
   const fake = fakeSettings();
-  const seen: string[] = [];
-  const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => null,
-    publicEndpoint: async (endpoint) => {
-      seen.push(endpoint);
-      if (endpoint === "activation-status") return { status: 200, json: { state: "login", passkey: true } };
-      if (endpoint === "auth-passkey-options") return { status: 200, json: { options: {} } };
-      return null;
-    },
-    sessionEndpoint: async () => null,
-  };
-  const dashboard = makeDashboard(fake, provider);
+  const provider: DashboardAuthProvider = { authenticate: async () => null };
+  const dashboard = makeDashboard(fake, provider, () => false);
 
-  const status = await dashboard.api("activation-status", "", {});
-  assert.deepEqual(status.json, { state: "login", passkey: true });
-  const options = await dashboard.api("auth-passkey-options", "", {}, { ip: "1.2.3.4" });
-  assert.equal(options.status, 200);
-  const view = await dashboard.api("view", "", { page: "customers" });
-  assert.equal((view.json as { state?: string }).state, "expired");
-  assert.deepEqual(seen, ["activation-status", "auth-passkey-options"]);
+  const status = await dashboard.api("status", "", {});
+  assert.deepEqual(status.json, { state: "login", ready: false });
+  assert.deepEqual((await makeDashboard(fake, provider).api("status", "", {})).json, { state: "login", ready: true });
+  for (const endpoint of ["view", "action", "search", "logout", "auth-stepup", "activation-status"]) {
+    const res = await dashboard.api(endpoint, "", { page: "customers" });
+    assert.equal((res.json as { state?: string }).state, "expired", endpoint);
+  }
 });
 
-test("api: locked session gates everything but activation-status (incl. auth-* endpoints)", async () => {
-  const fake = fakeSettings();
-  const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("locked"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => ({ status: 200, json: { ok: true } }),
-  };
-  const dashboard = makeDashboard(fake, provider);
-
-  const status = await dashboard.api("activation-status", "cookie", {});
-  assert.equal((status.json as { state: string }).state, "locked");
-  assert.equal((status.json as { activationCode?: string }).activationCode, "AAAA-BBBB");
-  const view = await dashboard.api("view", "cookie", { page: "customers" });
-  assert.equal(view.status, 403);
-  const stepup = await dashboard.api("auth-stepup", "cookie", {});
-  assert.equal(stepup.status, 403);
-});
-
-test("api: active session serves views + session auth endpoints; disabled → 404", async () => {
+test("api: an active session serves views; the old auth endpoints are gone; disabled gives 404", async () => {
   const fake = fakeSettings();
   let loggedOut = false;
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active", { logout: async () => void (loggedOut = true) }),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async (endpoint) => (endpoint === "auth-stepup" ? { status: 200, json: { ok: true } } : null),
+    authenticate: async () => fakeAuthResult({ logout: async () => void (loggedOut = true) }),
   };
   const dashboard = makeDashboard(fake, provider);
 
+  const status = await dashboard.api("status", "cookie", {});
+  assert.deepEqual(status.json, { state: "active", adminName: "ada@example.test", areas: null });
   const view = await dashboard.api("view", "cookie", { page: "customers" });
   assert.equal(view.status, 200);
   const v = view.json as { title: string; testMode: boolean; actorLabel: string };
   assert.equal(v.title, "Customers");
   assert.equal(v.testMode, true);
-  assert.equal(v.actorLabel, "Ada · admin");
+  assert.equal(v.actorLabel, "ada@example.test · admin");
 
-  const stepup = await dashboard.api("auth-stepup", "cookie", {});
-  assert.deepEqual(stepup.json, { ok: true });
-  const unknownAuth = await dashboard.api("auth-nope", "cookie", {});
-  assert.equal(unknownAuth.status, 404);
+  for (const gone of ["auth-stepup", "auth-passkey-options", "activation-status"]) {
+    assert.equal((await dashboard.api(gone, "cookie", {})).status, 404, gone);
+  }
 
   await dashboard.api("logout", "cookie", {});
   assert.equal(loggedOut, true);
@@ -276,29 +140,38 @@ test("api: active session serves views + session auth endpoints; disabled → 40
   fake.disable();
   const disabled = await dashboard.api("view", "cookie", { page: "customers" });
   assert.equal(disabled.status, 404);
-  const page = await dashboard.page("", "cookie");
+  const page = await dashboard.page();
   assert.ok(!("html" in page) && page.status === 404);
 });
 
-test("page: provider outcomes map to shell/reject; setCookie only when provided", async () => {
+test("api: status carries the area menu of a person with several areas", async () => {
   const fake = fakeSettings();
-  const provider: DashboardAuthProvider = {
-    enter: async ({ token }) => {
-      if (token === "bad") return { kind: "reject", status: 401, message: "no" };
-      if (token === "mint") return { kind: "page", sessionCookie: "__Host-billing=abc; Path=/" };
-      return { kind: "page" };
-    },
-    authenticate: async () => null,
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
-  };
-  const dashboard = makeDashboard(fake, provider);
-  const rejected = await dashboard.page("bad", "");
-  assert.ok(!("html" in rejected) && rejected.status === 401);
-  const minted = await dashboard.page("mint", "");
-  assert.ok("html" in minted && minted.sessionCookie?.startsWith("__Host-billing="));
-  const login = await dashboard.page("", "");
-  assert.ok("html" in login && login.sessionCookie === undefined);
+  const stripe = { isTestMode: () => true } as unknown as StripeClient;
+  const { AreaMenus } = await import("../../auth/oidc/areas");
+  const dashboard = new Dashboard(
+    fake.store,
+    { authenticate: async () => fakeAuthResult({ actor: { id: "42", name: "ada@example.test", role: "admin", isAdmin: true, areas: ["queue", "panel", "config"] } }) },
+    [fakeSection()],
+    { stripe, settings: fake.store, stores: {} as never, billing: {} as never },
+    () => true,
+    undefined,
+    new AreaMenus(async () => 9)
+  );
+  const json = (await dashboard.api("status", "cookie", {})).json as { areas: { current: string; items: Array<{ key: string; count?: number }> } };
+  assert.equal(json.areas.current, "panel");
+  assert.deepEqual(json.areas.items.map((i) => i.key), ["queue", "panel", "config"]);
+  assert.equal(json.areas.items[0].count, 9);
+});
+
+test("page: the shell is the same for everyone and carries the sign-in link", async () => {
+  const fake = fakeSettings();
+  const dashboard = makeDashboard(fake, { authenticate: async () => null });
+  const page = await dashboard.page();
+  assert.ok("html" in page);
+  if ("html" in page) {
+    assert.match(page.html, /href="\/auth\/start\?app=panel"/);
+    assert.ok(page.html.includes(`nonce="${page.nonce}"`));
+  }
 });
 
 // ---- Stripe atoms: cell/metric helpers ----
@@ -455,7 +328,7 @@ function fakeCustomerCtx(): DashboardCtx {
     stores,
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never } as unknown as DashboardCtx["billing"],
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => false },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => false },
   } as unknown as DashboardCtx;
 }
 
@@ -543,30 +416,24 @@ test("customers list: strong name cell, search filter, N items footer", async ()
 
 // ---- Security page rail ----
 
-test("security page: factors + emergency in the rail, tables in main", async () => {
+test("security page: the emergency lever in the rail, sessions and activity in main", async () => {
   const section = makeSecuritySection({
-    credentials: {
-      listForUser: async () => [],
-      hasPassphrase: async () => true,
-    } as unknown as CredentialStore,
     sessions: { listForUser: async () => [] } as unknown as DashboardDbSessions,
     audit: { recent: async () => [] } as unknown as DashboardAudit,
   });
   const ctx = {
-    actor: { id: "42", name: "Ada", role: "admin", isAdmin: true },
-    settings: { dashboardEpoch: () => 0, yubicoClientId: () => null } as never,
+    actor: { id: "42", name: "ada@example.test", role: "admin", isAdmin: true },
+    settings: { dashboardEpoch: () => 0 } as never,
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => false },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => false },
   } as unknown as DashboardCtx;
   const page = await section.buildPage(ctx, { page: "security" });
-  assert.ok(page!.rail && page!.rail.length === 2);
-  const [factors, emergency] = page!.rail as KeyValueBlock[];
-  assert.equal(factors.title, "Sign-in factors");
-  assert.equal(emergency.title, "Emergency");
+  assert.ok(page!.rail && page!.rail.length === 1);
+  const [emergency] = page!.rail as KeyValueBlock[];
+  assert.equal(emergency.title, "Emergency levers");
   assert.ok(emergency.actions?.some((a) => a.key === "section:security.signout_everywhere"));
-  // The main column keeps the tables + activity, and no kv cards remain there.
-  const mainTables = page!.blocks.filter((b) => b.type === "table");
-  assert.equal(mainTables.length, 2);
+  assert.equal(page!.blocks.filter((b) => b.type === "table").length, 1);
+  assert.equal(page!.blocks.filter((b) => b.type === "timeline").length, 1);
   assert.ok(!page!.blocks.some((b) => b.type === "kv"));
 });
 
@@ -861,10 +728,7 @@ test("api action: registry keys enforce T1 CONFIRM and T2 fresh-factor server-si
   const fake = fakeSettings();
   const gatewayCalls: string[] = [];
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const stripe = { isTestMode: () => true } as unknown as StripeClient;
   const dashboard = new Dashboard(fake.store, provider, [fakeSection()], {
@@ -880,7 +744,7 @@ test("api action: registry keys enforce T1 CONFIRM and T2 fresh-factor server-si
         },
       } as never,
     },
-  });
+  }, () => true);
 
   // T1: dangerous registry action without CONFIRM is refused before the gateway.
   const noConfirm = await dashboard.api("action", "c", { key: "charge.refund_full", params: { chargeId: "ch_1" } });
@@ -1000,7 +864,7 @@ function paymentsCtx(): DashboardCtx {
       gateway: {} as never,
     } as unknown as DashboardCtx["billing"],
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
 }
 
@@ -1304,7 +1168,7 @@ function homeCtx(): DashboardCtx {
       gateway: {} as never,
     } as unknown as DashboardCtx["billing"],
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => false },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => false },
   } as unknown as DashboardCtx;
 }
 
@@ -1362,10 +1226,7 @@ test("balances: buckets, paginated payouts, latest transactions with source link
 test("api search: throttled per actor, delegates to GlobalSearch", async () => {
   const fake = fakeSettings();
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const stripe = { isTestMode: () => true } as unknown as StripeClient;
   let calls = 0;
@@ -1375,7 +1236,7 @@ test("api search: throttled per actor, delegates to GlobalSearch", async () => {
     stores: {} as never,
     billing: {} as never,
     search: { run: async (term: string) => { calls++; return { groups: [{ label: "Customers", hits: [{ title: term, ref: { page: "customers" } }] }] }; } } as unknown as GlobalSearch,
-  });
+  }, () => true);
   const first = await dashboard.api("search", "c", { term: "ada" });
   assert.equal(first.status, 200);
   assert.equal((first.json as { groups: unknown[] }).groups.length, 1);
@@ -1532,7 +1393,7 @@ function subsCtx(overrides: { previewThrows?: boolean; testMode?: boolean; testC
     } as unknown as DashboardCtx["stores"],
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never } as unknown as DashboardCtx["billing"],
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
 }
 
@@ -1743,7 +1604,7 @@ function invoiceCtx(status: string): DashboardCtx {
     stores: { session: { findDiscordIdsByStripeId: async () => [] } } as unknown as DashboardCtx["stores"],
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never } as unknown as DashboardCtx["billing"],
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
 }
 
@@ -1851,10 +1712,7 @@ test("api belts: off-session invoice pay demands a fresh factor; send does not",
   const fake = fakeSettings();
   const gatewayCalls: string[] = [];
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const dashboard = new Dashboard(fake.store, provider, [fakeSection()], {
     stripe: { isTestMode: () => true } as unknown as StripeClient,
@@ -1864,7 +1722,7 @@ test("api belts: off-session invoice pay demands a fresh factor; send does not",
       actions: {} as never,
       gateway: { request: async (_a: unknown, key: string) => { gatewayCalls.push(key); return { kind: "executed", text: "ok" }; } } as never,
     },
-  });
+  }, () => true);
   const pay = await dashboard.api("action", "c", {
     key: "invoice.collect",
     params: { invoiceId: "in_1", op: "pay" },
@@ -1973,10 +1831,7 @@ test("HomeMetrics: daily bucketing, truncation notes, TTL cache + singleflight, 
 test("api series: validates key/window and serves HomeMetrics", async () => {
   const fake = fakeSettings();
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const dashboard = new Dashboard(fake.store, provider, [fakeSection()], {
     stripe: { isTestMode: () => true } as unknown as StripeClient,
@@ -1987,7 +1842,7 @@ test("api series: validates key/window and serves HomeMetrics", async () => {
       series: async (key: string, window: string) =>
         key === "gross_volume" ? { key, unit: "currency", currency: "EUR", points: [{ label: "07-18", v: 29 }], window } : null,
     } as never,
-  });
+  }, () => true);
   const ok = await dashboard.api("series", "c", { key: "gross_volume", window: "7d" });
   assert.equal(ok.status, 200);
   assert.equal((ok.json as { points: unknown[] }).points.length, 1);
@@ -2270,7 +2125,7 @@ function disputesCtx(fakes?: ReturnType<typeof evidenceFakes>): DashboardCtx {
     } as unknown as DashboardCtx["stores"],
     billing: { actions: { effectiveMode: () => "direct" } } as never,
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
 }
 
@@ -2560,15 +2415,15 @@ test("dispute workbench: live detail (evidence widget states, submit ceremony, r
   // answer, so it asks for a fresh factor instead of a Discord code plus a
   // typed word. A ceremony performed constantly stops being read.
   assert.equal(submit.stepUp, true);
-  assert.ok(!submit.dangerous && !submit.reverseConfirm, "no typed CONFIRM, no reverse code");
+  assert.ok(!submit.dangerous, "no typed CONFIRM");
   assert.deepEqual(submit.params, { disputeId: "dp_1" });
   assert.match(submit.summary!, /1 text field/);
   assert.match(submit.summary!, /exactly one submission/);
   const refund = byKey["charge.refund_full"];
   assert.deepEqual(refund.params, { chargeId: "ch_1" });
-  // Accept as lost did NOT change: it is rare and genuinely destructive, and
-  // rarity is what keeps a heavy ceremony meaningful.
-  assert.ok(byKey["section:disputes.accept"].reverseConfirm);
+  // Accept as lost keeps the typed CONFIRM on top of the recent sign-in: it is
+  // rare and genuinely destructive.
+  assert.ok(byKey["section:disputes.accept"].stepUp);
   assert.ok(byKey["section:disputes.accept"].dangerous);
 
   const widget = page!.blocks.find((b) => b.type === "evidence") as EvidenceBlock;
@@ -2604,7 +2459,7 @@ test("dispute workbench: Build evidence is offered on the page, not only in Disc
   assert.deepEqual(button.params, { disputeId: "dp_1" });
   // Staging is submit:false, so this must NOT wear the ceremonies that guard
   // the actions which actually reach the bank.
-  assert.ok(!button.dangerous && !button.reverseConfirm, "building evidence is not a bank-facing action");
+  assert.ok(!button.dangerous && !button.stepUp, "building evidence is not a bank-facing action");
   // Something is already staged on this fixture, so the label says so.
   assert.equal(button.label, "Rebuild evidence");
 
@@ -2654,7 +2509,7 @@ test("dispute workbench: closed dispute renders read-only (submit/accept disable
   assert.equal(widget.editable, false);
 });
 
-test("dispute actions: submit demands a FRESH FACTOR, accept still demands the Discord reverse code", async () => {
+test("dispute actions: submit demands a recent sign-in, accept demands the typed CONFIRM and a recent sign-in", async () => {
   const fakes = evidenceFakes();
   const section = makeDisputesSection(disputesDeps(fakes));
   const stale = (base: DashboardCtx): DashboardCtx =>
@@ -2674,18 +2529,19 @@ test("dispute actions: submit demands a FRESH FACTOR, accept still demands the D
   assert.equal(ran.ok, true);
   assert.deepEqual(fakes.calls.claims, [{ actor: "42", id: "dispute-submit-dp_1", action: "dispute_submit" }]);
 
-  // Accept as lost is unchanged, and a fresh factor does NOT stand in for the
-  // reverse code: the two gates are separate and it still demands its own.
-  const acceptNoReverse = await section.action!(disputesCtx(fakes), {
+  // Accept as lost: the word alone is not enough, and neither is the sign-in
+  // without the word.
+  const acceptStale = await section.action!(stale(disputesCtx(fakes)), {
     key: "section:disputes.accept",
     params: { disputeId: "dp_1" },
     confirmWord: "CONFIRM",
   });
-  assert.deepEqual(acceptNoReverse, { ok: false, needsReverse: true });
+  assert.deepEqual(acceptStale, { ok: false, needsStepUp: true });
+  const acceptNoWord = await section.action!(disputesCtx(fakes), { key: "section:disputes.accept", params: { disputeId: "dp_1" } });
+  assert.equal(acceptNoWord.ok, false);
   assert.deepEqual(fakes.calls.close, []);
 
-  const ctxWithReverse = { ...disputesCtx(fakes), reverse: { satisfied: true } } as DashboardCtx;
-  const accept = await section.action!(ctxWithReverse, {
+  const accept = await section.action!(disputesCtx(fakes), {
     key: "section:disputes.accept",
     params: { disputeId: "dp_1" },
     confirmWord: "CONFIRM",
@@ -3404,6 +3260,7 @@ test("customer editing: create/update validation, '-' clears, delete is T1+T3 an
   let unlinked = 0;
   const ctx = {
     actor: { id: "42", name: "Ada", isAdmin: true, role: "admin" },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
     stripe: {
       createCustomer: async (p: Record<string, unknown>) => ({ id: "cus_new", ...p }),
       updateCustomer: async (_id: string, p: Record<string, unknown>) => {
@@ -3447,16 +3304,16 @@ test("customer editing: create/update validation, '-' clears, delete is T1+T3 an
   });
   assert.equal(badLink.ok, false);
 
-  const delNoReverse = await section.action!(ctx, {
+  const staleCtx = { ...ctx, security: { ...ctx.security, stepUpFresh: () => false } } as DashboardCtx;
+  const delStale = await section.action!(staleCtx, {
     key: "section:customers.delete",
     params: { customerId: "cus_1" },
     confirmWord: "CONFIRM",
   });
-  assert.deepEqual(delNoReverse, { ok: false, needsReverse: true });
+  assert.deepEqual(delStale, { ok: false, needsStepUp: true });
   assert.deepEqual(deleted, []);
 
-  const ctxReverse = { ...ctx, reverse: { satisfied: true } } as DashboardCtx;
-  const del = await section.action!(ctxReverse, {
+  const del = await section.action!(ctx, {
     key: "section:customers.delete",
     params: { customerId: "cus_1" },
     confirmWord: "CONFIRM",
@@ -3506,11 +3363,9 @@ test("client JS modules parse and the shell embeds them nonced", () => {
   const html = renderDashboardShell({ nonce: "test-nonce-123" });
   assert.ok(html.includes('<style nonce="test-nonce-123">'));
   assert.ok(html.includes('<script nonce="test-nonce-123">'));
-  assert.ok(html.includes('id="lock"'));
   assert.ok(html.includes('id="login"'));
-  assert.ok(html.includes('id="loginYubi"'));
-  assert.ok(html.includes('id="stepup"'));
-  assert.ok(html.includes('id="stepupYubi"'));
+  assert.ok(html.includes('href="/auth/start?app=panel"'));
+  for (const gone of ['id="loginYubi"', 'id="stepup"', 'id="stepupYubi"', "passkey", "TOTP"]) assert.ok(!html.includes(gone), gone);
   assert.ok(html.includes('id="modal"'));
   // Chrome: bell, hamburger + scrim, help dialog, peek module.
   assert.ok(html.includes('id="bellbtn"'));
@@ -3858,10 +3713,7 @@ test("dashboard belts: charge.create always steps up; subscription.create steps 
   const fake = fakeSettings();
   const gatewayCalls: string[] = [];
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const stripe = { isTestMode: () => true } as unknown as StripeClient;
   const dashboard = new Dashboard(fake.store, provider, [fakeSection()], {
@@ -3877,7 +3729,7 @@ test("dashboard belts: charge.create always steps up; subscription.create steps 
         },
       } as never,
     },
-  });
+  }, () => true);
   // charge.create without a fresh factor → needsStepUp, nothing executed.
   const charge = await dashboard.api("action", "sess", {
     key: "charge.create",
@@ -3983,7 +3835,7 @@ test("payout create: CONFIRM + fresh factor + available-balance preflight, then 
   assert.ok(ok.text!.includes("po_new"));
 });
 
-function payoutWriteCtx(payout: Record<string, unknown>, opts: { stepUpFresh?: boolean; reverseSatisfied?: boolean } = {}) {
+function payoutWriteCtx(payout: Record<string, unknown>, opts: { stepUpFresh?: boolean } = {}) {
   const calls: Record<string, unknown[]> = { cancel: [], reverse: [] };
   const ctx = {
     actor: { id: "42", name: "Ada", role: "admin", isAdmin: true },
@@ -4004,8 +3856,7 @@ function payoutWriteCtx(payout: Record<string, unknown>, opts: { stepUpFresh?: b
     stores: {} as never,
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never },
     audit: async () => {},
-    ...(opts.reverseSatisfied !== undefined ? { reverse: { satisfied: opts.reverseSatisfied } } : {}),
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => opts.stepUpFresh !== false },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => opts.stepUpFresh !== false },
   } as unknown as DashboardCtx;
   return { ctx, calls };
 }
@@ -4020,7 +3871,7 @@ test("payout detail: pending → T2 Cancel; paid → T3 Reverse; reversed → ba
   const paid = await makeBalancesSection().buildPage(payoutWriteCtx({ ...base, status: "paid" }).ctx, { page: "balances.detail", params: { id: "po_1" } });
   const paidHeader = paid!.blocks[0] as HeaderBlock;
   const reverse = paidHeader.actions!.find((a) => a.key === "section:balances.payout_reverse")!;
-  assert.equal(reverse.reverseConfirm, true);
+  assert.equal(reverse.stepUp, true);
   assert.equal(reverse.dangerous, true);
   const reversed = await makeBalancesSection().buildPage(payoutWriteCtx({ ...base, status: "paid", reversed_by: "po_rev" }).ctx, { page: "balances.detail", params: { id: "po_1" } });
   const reversedHeader = reversed!.blocks[0] as HeaderBlock;
@@ -4059,16 +3910,16 @@ test("payout cancel/reverse: T2/T3 belts + live status revalidation before any S
   });
   assert.equal(refused.ok, false);
   assert.equal(paidCancel.calls.cancel.length, 0);
-  // Reverse: CONFIRM → reverse code → paid-only + not-already-reversed → reversePayout.
-  const noCode = payoutWriteCtx({ ...pendingPayout, status: "paid" }, { reverseSatisfied: false });
-  const needsReverse = await section.action!(noCode.ctx, {
+  // Reverse: CONFIRM → recent sign-in → paid-only + not-already-reversed → reversePayout.
+  const stale = payoutWriteCtx({ ...pendingPayout, status: "paid" }, { stepUpFresh: false });
+  const needsStepUp = await section.action!(stale.ctx, {
     key: "section:balances.payout_reverse",
     params: { id: "po_1" },
     confirmWord: "CONFIRM",
   });
-  assert.equal(needsReverse.needsReverse, true);
-  assert.equal(noCode.calls.reverse.length, 0);
-  const withCode = payoutWriteCtx({ ...pendingPayout, status: "paid" }, { reverseSatisfied: true });
+  assert.equal(needsStepUp.needsStepUp, true);
+  assert.equal(stale.calls.reverse.length, 0);
+  const withCode = payoutWriteCtx({ ...pendingPayout, status: "paid" });
   const reversedRes = await section.action!(withCode.ctx, {
     key: "section:balances.payout_reverse",
     params: { id: "po_1" },
@@ -4076,7 +3927,7 @@ test("payout cancel/reverse: T2/T3 belts + live status revalidation before any S
   });
   assert.equal(reversedRes.ok, true);
   assert.deepEqual(withCode.calls.reverse, ["po_1"]);
-  const already = payoutWriteCtx({ ...pendingPayout, status: "paid", reversed_by: "po_x" }, { reverseSatisfied: true });
+  const already = payoutWriteCtx({ ...pendingPayout, status: "paid", reversed_by: "po_x" });
   const dupe = await section.action!(already.ctx, {
     key: "section:balances.payout_reverse",
     params: { id: "po_1" },
@@ -4116,7 +3967,7 @@ function reviewsCtx(overrides: { reviewOpen?: boolean } = {}) {
     audit: async (line: string) => {
       audits.push(line);
     },
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
   return { ctx, approved, audits };
 }
@@ -4186,7 +4037,7 @@ test("customer portal config: list w/ feature summary + T1 toggle edits; empty s
       stores: {} as never,
       billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never },
       audit: async () => {},
-      security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+      security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
     }) as unknown as DashboardCtx;
   const section = makePortalSection();
   const page = await section.buildPage(mkCtx([config]), { page: "portal", filters: {} });
@@ -4384,7 +4235,7 @@ function linksCtx() {
     stores: {} as never,
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never },
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
   return { ctx, created, toggled };
 }
@@ -4561,7 +4412,7 @@ function quotesCtx(opts: { stepUpFresh?: boolean } = {}) {
     stores: {} as never,
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never },
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => opts.stepUpFresh !== false },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => opts.stepUpFresh !== false },
   } as unknown as DashboardCtx;
   return { ctx, created, ops };
 }
@@ -4723,7 +4574,7 @@ function metersCtx() {
     stores: {} as never,
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never },
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
   return { ctx, created, toggled, summaryQueries };
 }
@@ -4849,10 +4700,7 @@ test("api belts: capture is unconditional T2; endTrialNow is param-aware T2; cou
   const fake = fakeSettings();
   const gatewayCalls: string[] = [];
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const dashboard = new Dashboard(fake.store, provider, [fakeSection()], {
     stripe: { isTestMode: () => true } as unknown as StripeClient,
@@ -4862,7 +4710,7 @@ test("api belts: capture is unconditional T2; endTrialNow is param-aware T2; cou
       actions: {} as never,
       gateway: { request: async (_a: unknown, key: string) => { gatewayCalls.push(key); return { kind: "executed", text: "ok" }; } } as never,
     },
-  });
+  }, () => true);
   // Capture: CONFIRM given, factor stale → needsStepUp (belt before the gateway).
   const cap = await dashboard.api("action", "c", {
     key: "payment_intent.capture",
@@ -5119,7 +4967,7 @@ test("payments section actions: top-up belts + Stripe error surfacing; instant p
   const staleCtx = paymentsCtx();
   (staleCtx as unknown as { security: Record<string, unknown> }).security = {
     sessionIdHash: "h",
-    authMethod: "passkey",
+    authMethod: "authentik",
     stepUpFresh: () => false,
   };
   const stale = await section.action!(staleCtx, {
@@ -5129,7 +4977,7 @@ test("payments section actions: top-up belts + Stripe error surfacing; instant p
   });
   assert.equal(stale.needsStepUp, true);
   const fresh = paymentsCtx();
-  (fresh as unknown as { security: Record<string, unknown> }).security = { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true };
+  (fresh as unknown as { security: Record<string, unknown> }).security = { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true };
   (fresh.stripe as unknown as Record<string, unknown>).createTopUp = async () => {
     throw new Error("Top-ups to this account are not allowed (no verified bank).");
   };
@@ -5140,7 +4988,7 @@ test("payments section actions: top-up belts + Stripe error surfacing; instant p
   });
   assert.match(refused.error ?? "", /no verified bank/);
   const okTopup = paymentsCtx();
-  (okTopup as unknown as { security: Record<string, unknown> }).security = { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true };
+  (okTopup as unknown as { security: Record<string, unknown> }).security = { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true };
   const topups: Array<Record<string, unknown>> = [];
   (okTopup.stripe as unknown as Record<string, unknown>).createTopUp = async (p: Record<string, unknown>) => {
     topups.push(p);
@@ -5156,7 +5004,7 @@ test("payments section actions: top-up belts + Stripe error surfacing; instant p
 
   // Instant payout: missing instant_available bucket → friendly refusal.
   const instant = paymentsCtx();
-  (instant as unknown as { security: Record<string, unknown> }).security = { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true };
+  (instant as unknown as { security: Record<string, unknown> }).security = { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true };
   const noBucket = await section.action!(instant, {
     key: "section:payments.payout_create",
     params: { amountMajor: 10, currency: "eur", method: "instant" },
@@ -5536,10 +5384,7 @@ test("registry subscription.schedule: parse/revalidate matrix; set_phases rebuil
   // Dashboard belts: op cancel = T2, set_phases = T1 only.
   const fake = fakeSettings();
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const gatewayCalls: string[] = [];
   const dashboard = new Dashboard(fake.store, provider, [fakeSection()], {
@@ -5550,7 +5395,7 @@ test("registry subscription.schedule: parse/revalidate matrix; set_phases rebuil
       actions: {} as never,
       gateway: { request: async (_a: unknown, key: string) => { gatewayCalls.push(key); return { kind: "executed", text: "ok" }; } } as never,
     },
-  });
+  }, () => true);
   const cancel = await dashboard.api("action", "c", {
     key: "subscription.schedule",
     params: { subscriptionId: "sub_1", op: "cancel" },
@@ -5749,7 +5594,7 @@ function invoiceComposerCtx() {
     stores: {} as never,
     billing: { actions: { effectiveMode: () => "direct" }, gateway: {} as never },
     audit: async () => {},
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
   return ctx;
 }
@@ -5908,7 +5753,7 @@ test("customer 360: inline edit on the Details card, row actions on subs/invoice
   assert.equal(grantsCreated.length, 0);
   (ctx as unknown as { security: Record<string, unknown> }).security = {
     sessionIdHash: "h",
-    authMethod: "passkey",
+    authMethod: "authentik",
     stepUpFresh: () => true,
   };
   const granted = await section.action!(ctx, {
@@ -6172,7 +6017,7 @@ function webhooksCtx(opts: { botManagedId?: string | null } = {}) {
     audit: async (c: string) => {
       audits.push(c);
     },
-    security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => true },
+    security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => true },
   } as unknown as DashboardCtx;
   return { ctx, audits, updates, deletes };
 }
@@ -6480,7 +6325,7 @@ test("payout schedule: T1+T2 belts run before any write; anchor/manual validatio
         },
       },
       audit: async () => {},
-      security: { sessionIdHash: "h", authMethod: "passkey", stepUpFresh: () => stepUpFresh },
+      security: { sessionIdHash: "h", authMethod: "authentik", stepUpFresh: () => stepUpFresh },
     }) as unknown as DashboardCtx;
   const ctx = mk(true);
 
@@ -6537,10 +6382,7 @@ test("payout schedule: T1+T2 belts run before any write; anchor/manual validatio
 test("bell: nav-badges collects attention items (iso-sorted newest first, capped at 15); home attention() mirrors the inbox", async () => {
   const fake = fakeSettings();
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   // A section whose attention() over-produces on purpose (cap check).
   const noisy: DashboardSectionModule = {
@@ -6562,7 +6404,7 @@ test("bell: nav-badges collects attention items (iso-sorted newest first, capped
     settings: fake.store,
     stores: {} as never,
     billing: {} as never,
-  });
+  }, () => true);
   const res = await dashboard.api("nav-badges", "cookie", {});
   const json = res.json as { badges: Record<string, string>; attention?: Array<{ label: string; iso: string }> };
   assert.equal(json.badges.customers, "3");
@@ -6591,10 +6433,7 @@ test("bell: nav-badges collects attention items (iso-sorted newest first, capped
 test("peek: endpoint allowlists pages, validates ids per kind, caches 30s; section peeks are last4-only plain text", async () => {
   const fake = fakeSettings();
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   let customerReads = 0;
   const peekSection: DashboardSectionModule = {
@@ -6612,7 +6451,7 @@ test("peek: endpoint allowlists pages, validates ids per kind, caches 30s; secti
     settings: fake.store,
     stores: {} as never,
     billing: {} as never,
-  });
+  }, () => true);
   // Unknown page + malformed ids never reach the module.
   const badPage = await dashboard.api("peek", "cookie", { page: "security", id: "cus_1" });
   assert.equal(badPage.status, 404);
@@ -7242,10 +7081,7 @@ test("money out: a mixed-currency window reports one currency instead of adding 
 test("api view: a hyphenated page name routes instead of 400ing (money-out lives at /billing/money-out)", async () => {
   const fake = fakeSettings();
   const provider: DashboardAuthProvider = {
-    enter: async () => ({ kind: "page" }),
-    authenticate: async () => fakeAuthResult("active"),
-    publicEndpoint: async () => null,
-    sessionEndpoint: async () => null,
+    authenticate: async () => fakeAuthResult(),
   };
   const hyphenSection: DashboardSectionModule = {
     nav: [{ key: "money-out", label: "Money out", page: "money-out", group: "Operate" }],
@@ -7257,7 +7093,7 @@ test("api view: a hyphenated page name routes instead of 400ing (money-out lives
     settings: fake.store,
     stores: {} as never,
     billing: { actions: {} as never, gateway: {} as never },
-  });
+  }, () => true);
 
   const ok = await dashboard.api("view", "c", { page: "money-out" });
   assert.equal(ok.status, 200, "a hyphenated page must not be rejected as a bad request");

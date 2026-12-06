@@ -1,7 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { DashboardSession as DbRow, PrismaClient } from "../../generated/prisma/client";
 
-// DB-backed standing sessions for the dashboard (dashboard_sessions): survive
+// DB-backed sessions for the dashboard (dashboard_sessions): survive
 // deploy restarts, 7d sliding idle / 30d absolute (user-chosen), row id =
 // SHA-256 hex of the cookie token so a DB dump yields nothing usable. An
 // in-memory read-through cache keeps the hot path off the DB; lastSeenAt is
@@ -12,26 +12,29 @@ export const ABSOLUTE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const LAST_SEEN_WRITE_INTERVAL_MS = 60_000;
 const MAX_SESSIONS_PER_ADMIN = 10;
 const MAX_SESSIONS_GLOBAL = 50;
-const MAX_ACTIVATION_ATTEMPTS = 5;
-const LOCKED_TTL_MS = 10 * 60 * 1000; // unactivated sessions die after 10 min
 
-// Crockford base32 (no I/L/O/U).
-const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-export type StandingAuthMethod = "passkey" | "totp" | "breakglass" | "yubikey";
+export type StandingAuthMethod = "authentik";
 
 export interface StandingSession {
   idHash: string;
-  discordUserId: string;
-  adminName: string;
+  // The sign-in subject at the identity provider (the column is called
+  // discordUserId).
+  subject: string;
+  name: string;
+  email: string;
+  // The dashboard areas the person's groups open, comma separated.
+  areas: string;
+  // "admin" | "operator", from the person's groups at the last check.
+  role: string;
+  // Encrypted; empty on a session of the former sign-in, which is refused.
+  refreshToken: string;
   epoch: number;
-  state: "locked" | "active";
-  authMethod: StandingAuthMethod;
-  activationCode: string | null;
   uaFirst: string | null;
   ipFirst: string | null;
   ipLast: string | null;
-  stepUpAt: Date | null;
+  // The person's last sign-in time at the provider (a confirmation moves it).
+  authAt: Date | null;
+  lastVerifiedAt: Date;
   createdAt: Date;
   lastSeenAt: Date;
   absoluteExpiresAt: Date;
@@ -47,40 +50,43 @@ export class DashboardDbSessions {
   constructor(private prisma: PrismaClient) {}
 
   // Creates a session and returns the raw cookie token (exists only in the
-  // Set-Cookie header from here on). state "locked" sessions carry an
-  // activation code for the Discord ceremony; "active" sessions (trusted
-  // factors: trusted passkey, yubikey) are usable immediately.
+  // Set-Cookie header from here on).
   async create(input: {
-    discordUserId: string;
-    adminName: string;
+    subject: string;
+    name: string;
+    email: string;
+    areas: string;
+    role: string;
+    refreshToken: string | null;
+    authAt: Date;
     epoch: number;
-    state: "locked" | "active";
-    authMethod: StandingAuthMethod;
-    credentialIdUsed?: string | null;
     ua?: string | null;
     ip?: string | null;
-  }): Promise<{ token: string; activationCode: string | null }> {
-    await this.enforceCaps(input.discordUserId);
+  }): Promise<string> {
+    await this.enforceCaps(input.subject);
     const token = randomBytes(32).toString("base64url");
-    const activationCode = input.state === "locked" ? newActivationCode() : null;
     const now = new Date();
     await this.prisma.dashboardSession.create({
       data: {
         id: hashSessionToken(token),
-        discordUserId: input.discordUserId,
-        adminName: input.adminName,
+        discordUserId: input.subject,
+        adminName: input.name.slice(0, 200),
+        email: input.email.slice(0, 200),
+        areas: input.areas.slice(0, 80),
+        role: input.role,
+        refreshToken: input.refreshToken ?? "",
         epoch: input.epoch,
-        state: input.state,
-        authMethod: input.authMethod,
-        credentialIdUsed: input.credentialIdUsed ?? null,
-        activationCode,
+        state: "active",
+        authMethod: "authentik",
+        stepUpAt: input.authAt,
+        lastVerifiedAt: now,
         uaFirst: input.ua?.slice(0, 300) ?? null,
         ipFirst: input.ip?.slice(0, 60) ?? null,
         ipLast: input.ip?.slice(0, 60) ?? null,
         absoluteExpiresAt: new Date(now.getTime() + ABSOLUTE_TTL_MS),
       },
     });
-    return { token, activationCode };
+    return token;
   }
 
   // null = missing/expired/revoked/epoch-mismatch (row is deleted on the way
@@ -102,12 +108,7 @@ export class DashboardDbSessions {
       this.cache.delete(idHash);
       return null;
     }
-    const idleCutoff = row.state === "locked" ? LOCKED_TTL_MS : IDLE_TTL_MS;
-    if (
-      row.epoch !== currentEpoch ||
-      now - row.lastSeenAt.getTime() > idleCutoff ||
-      now > row.absoluteExpiresAt.getTime()
-    ) {
+    if (row.epoch !== currentEpoch || now - row.lastSeenAt.getTime() > IDLE_TTL_MS || now > row.absoluteExpiresAt.getTime()) {
       await this.delete(idHash);
       return null;
     }
@@ -128,42 +129,6 @@ export class DashboardDbSessions {
     return toStanding(idHash, row);
   }
 
-  // Discord [Activate session] modal — flip the caller's most recent LOCKED
-  // session whose code matches. ≥5 misses kills that session.
-  async activate(
-    discordUserId: string,
-    code: string,
-    currentEpoch: number
-  ): Promise<{ ok: true } | { ok: false; reason: "notfound" | "locked_out" }> {
-    const rows = await this.prisma.dashboardSession.findMany({
-      where: { discordUserId, state: "locked", revokedAt: null, epoch: currentEpoch },
-      orderBy: { createdAt: "desc" },
-    });
-    const now = Date.now();
-    for (const row of rows) {
-      if (now - row.createdAt.getTime() > LOCKED_TTL_MS) continue;
-      if (row.activationCode && ctEqual(code, row.activationCode)) {
-        await this.prisma.dashboardSession.update({
-          where: { id: row.id },
-          data: { state: "active", activationCode: null, lastSeenAt: new Date() },
-        });
-        this.cache.delete(row.id);
-        return { ok: true };
-      }
-    }
-    // No match — burn an attempt on the most recent locked session.
-    const newest = rows[0];
-    if (newest) {
-      const attempts = newest.activationAttempts + 1;
-      if (attempts >= MAX_ACTIVATION_ATTEMPTS) {
-        await this.delete(newest.id);
-        return { ok: false, reason: "locked_out" };
-      }
-      await this.prisma.dashboardSession.update({ where: { id: newest.id }, data: { activationAttempts: attempts } });
-    }
-    return { ok: false, reason: "notfound" };
-  }
-
   // Security page: every live session for one admin, newest first.
   async listForUser(discordUserId: string, currentEpoch: number): Promise<StandingSession[]> {
     const rows = await this.prisma.dashboardSession.findMany({
@@ -172,11 +137,7 @@ export class DashboardDbSessions {
     });
     const now = Date.now();
     return rows
-      .filter(
-        (r) =>
-          now - r.lastSeenAt.getTime() <= (r.state === "locked" ? LOCKED_TTL_MS : IDLE_TTL_MS) &&
-          now <= r.absoluteExpiresAt.getTime()
-      )
+      .filter((r) => now - r.lastSeenAt.getTime() <= IDLE_TTL_MS && now <= r.absoluteExpiresAt.getTime())
       .map((r) => toStanding(r.id, r));
   }
 
@@ -195,10 +156,34 @@ export class DashboardDbSessions {
     await this.prisma.dashboardSession.deleteMany({ where: { id: idHash } });
   }
 
-  // T2 step-up stamp (fresh factor re-assert) — valid for a short window.
-  async markStepUp(idHash: string): Promise<void> {
+  // A confirmation at the provider (a fresh sign-in): the sensitive actions
+  // look at this for a short window.
+  async markConfirmed(idHash: string, authAt: Date): Promise<void> {
     this.cache.delete(idHash);
-    await this.prisma.dashboardSession.updateMany({ where: { id: idHash }, data: { stepUpAt: new Date() } });
+    await this.prisma.dashboardSession.updateMany({ where: { id: idHash }, data: { stepUpAt: authAt } });
+  }
+
+  // The provider confirmed the person again; it may hand out a new refresh
+  // token and a changed role.
+  async markVerified(idHash: string, update: { name: string; email: string; areas: string; role: string; refreshToken: string | null }): Promise<void> {
+    this.cache.delete(idHash);
+    await this.prisma.dashboardSession.updateMany({
+      where: { id: idHash },
+      data: {
+        lastVerifiedAt: new Date(),
+        adminName: update.name.slice(0, 200),
+        email: update.email.slice(0, 200),
+        areas: update.areas.slice(0, 80),
+        role: update.role,
+        ...(update.refreshToken ? { refreshToken: update.refreshToken } : {}),
+      },
+    });
+  }
+
+  async deleteForUser(subject: string): Promise<number> {
+    for (const [id, entry] of this.cache) if (entry.row.discordUserId === subject) this.cache.delete(id);
+    const res = await this.prisma.dashboardSession.deleteMany({ where: { discordUserId: subject } });
+    return res.count;
   }
 
   // Bounded storage: evict dead rows, cap per-admin and global live sessions
@@ -232,31 +217,20 @@ export class DashboardDbSessions {
 function toStanding(idHash: string, row: DbRow): StandingSession {
   return {
     idHash,
-    discordUserId: row.discordUserId,
-    adminName: row.adminName,
+    subject: row.discordUserId,
+    name: row.adminName,
+    email: row.email,
+    areas: row.areas,
+    role: row.role,
+    refreshToken: row.refreshToken,
     epoch: row.epoch,
-    state: row.state === "active" ? "active" : "locked",
-    authMethod: (row.authMethod as StandingAuthMethod) ?? "breakglass",
-    activationCode: row.activationCode,
     uaFirst: row.uaFirst,
     ipFirst: row.ipFirst,
     ipLast: row.ipLast,
-    stepUpAt: row.stepUpAt,
+    authAt: row.stepUpAt,
+    lastVerifiedAt: row.lastVerifiedAt,
     createdAt: row.createdAt,
     lastSeenAt: row.lastSeenAt,
     absoluteExpiresAt: row.absoluteExpiresAt,
   };
-}
-
-function newActivationCode(): string {
-  const bytes = randomBytes(8);
-  let s = "";
-  for (let i = 0; i < 8; i++) s += CROCKFORD[bytes[i] & 31];
-  return `${s.slice(0, 4)}-${s.slice(4)}`;
-}
-
-function ctEqual(a: string, b: string): boolean {
-  const ha = createHash("sha256").update(a).digest();
-  const hb = createHash("sha256").update(b).digest();
-  return timingSafeEqual(ha, hb);
 }

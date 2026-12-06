@@ -8,6 +8,7 @@ import { clientPeek } from "./clientPeek";
 import { clientCharts } from "./clientCharts";
 import { clientEvidence } from "./clientEvidence";
 import { clientLogin } from "./clientLogin";
+import { areaSwitchJs } from "./clientAreas";
 import { clientApp } from "./clientApp";
 
 // Self-contained HTML shell for the merged admin panel (/panel). Ships as a
@@ -39,51 +40,20 @@ ${dashboardCss()}
 </style>
 </head>
 <body>
-<div id="lock" class="overlay" hidden>
-  <div class="card">
-    <div class="spinner"></div>
-    <h2>Confirm in Discord to unlock</h2>
-    <p class="muted">Check your Discord DMs (or /panel → <strong>Activate session</strong>) and enter this code:</p>
-    <div id="lockcode" class="code" title="Click to copy">••••-••••</div>
-    <p class="codehint">Click the code to copy it</p>
-    <p class="muted">Waiting for confirmation…</p>
-  </div>
-</div>
 <div id="expired" class="overlay" hidden>
   <div class="card">
     <h2>Session ended</h2>
-    <p class="muted">This dashboard session expired or was revoked.</p>
+    <p class="muted">Your sign-in ended.</p>
     <button class="btn primary" id="expiredReload" type="button">Sign in again</button>
   </div>
 </div>
 <div id="login" class="overlay" hidden>
   <div class="card logincard">
-    <h2>Sign in</h2>
-    <p class="muted">Trusted passkey or YubiKey signs in directly; other factors confirm in Discord.</p>
+    <h2>Billing</h2>
+    <p class="muted">Sign in with your Postiz account.</p>
     <div id="loginErr" class="error" hidden></div>
-    <div id="loginStep1">
-      <button class="btn primary wide" id="loginPasskey" type="button">Sign in with passkey</button>
-      <div id="loginYubiWrap" hidden>
-        <label for="loginYubi">or click below and touch your YubiKey</label>
-        <input type="text" id="loginYubi" autocomplete="off" spellcheck="false">
-      </div>
-      <p class="muted small"><a id="loginTotpLink" href="#">Use authenticator code instead</a></p>
-    </div>
-    <div id="loginStep2" hidden>
-      <label>Passphrase</label>
-      <input type="password" id="loginPassphrase" autocomplete="current-password">
-      <button class="btn primary wide" id="loginPassGo" type="button">Continue</button>
-    </div>
-    <div id="loginStep3" hidden>
-      <label>Discord user ID</label>
-      <input type="text" id="totpUserId" autocomplete="username" inputmode="numeric">
-      <label>Passphrase</label>
-      <input type="password" id="totpPassphrase" autocomplete="current-password">
-      <label>Authenticator code</label>
-      <input type="text" id="totpCode" autocomplete="one-time-code" inputmode="numeric">
-      <button class="btn primary wide" id="loginTotpGo" type="button">Sign in</button>
-      <p class="muted small"><a id="loginBackLink" href="#">Back to passkey</a></p>
-    </div>
+    <a class="btn primary wide" id="loginGo" href="/auth/start?app=panel" hidden>Sign in</a>
+    <p class="muted small" id="loginNotReady" hidden>Sign-in is not set up yet. An admin finishes it in Discord: /config.</p>
   </div>
 </div>
 <div id="app" hidden>
@@ -130,11 +100,6 @@ ${dashboardCss()}
   <div class="summary" id="modalSummary"></div>
   <p class="muted" id="modalQueue" hidden>You are not an admin for this action; it will be queued for admin approval.</p>
   <div id="modalInputs"></div>
-  <div id="modalReverse" hidden>
-    <label>Reverse code from Discord</label>
-    <p class="muted">Press <strong>Show destructive-action code</strong> in Discord and enter the code:</p>
-    <input type="text" id="reverseCode" autocomplete="off">
-  </div>
   <div id="modalConfirm" hidden>
     <label>This action is destructive; type CONFIRM to proceed</label>
     <input type="text" id="confirmWord" autocomplete="off">
@@ -143,19 +108,6 @@ ${dashboardCss()}
   <div class="drow">
     <button class="btn" id="modalCancel" type="button">Cancel</button>
     <button class="btn primary" id="modalGo" type="button">Run</button>
-  </div>
-</dialog>
-<dialog id="stepup">
-  <h2>Verify it's you</h2>
-  <div class="summary">This action needs a fresh factor. No passkey on this device? Enter an authenticator code or touch your YubiKey:</div>
-  <label>Authenticator code</label>
-  <input type="text" id="stepupCode" autocomplete="one-time-code" inputmode="numeric">
-  <label>Or click here and touch your YubiKey</label>
-  <input type="text" id="stepupYubi" autocomplete="off" spellcheck="false">
-  <div id="stepupErr" class="error" hidden></div>
-  <div class="drow">
-    <button class="btn" id="stepupCancel" type="button">Cancel</button>
-    <button class="btn primary" id="stepupGo" type="button">Verify</button>
   </div>
 </dialog>
 <script nonce="${ctx.nonce}">
@@ -168,6 +120,7 @@ ${clientPalette}
 ${clientPeek}
 ${clientCharts}
 ${clientEvidence}
+${areaSwitchJs}
 ${clientLogin}
 D.defaultPage = "home";
 document.getElementById("expiredReload").addEventListener("click", function () { location.reload(); });

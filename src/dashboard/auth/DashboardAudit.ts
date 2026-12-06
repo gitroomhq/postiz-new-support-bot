@@ -12,7 +12,7 @@ export interface DashboardAuditEvent {
   actorId: string;
   actorName: string;
   kind: "auth" | "action" | "admin";
-  action: string; // e.g. "login.passkey", "session.revoke", "charge.refund_full"
+  action: string; // e.g. "login.authentik", "session.revoke", "charge.refund_full"
   targetId?: string | null;
   summary: string;
   outcome: "ok" | "denied" | "failed";
