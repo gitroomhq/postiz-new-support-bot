@@ -128,7 +128,6 @@ D.bindLinks = function () {
     while (t && t !== document.body && t.tagName !== "A") t = t.parentNode;
     if (!t || t.tagName !== "A" || t.target === "_blank") return;
     var href = t.getAttribute("href") || "";
-    if (href.indexOf(D.BASE + "/oauth/") === 0) return;
     if (href !== D.BASE && href.indexOf(D.BASE + "/") !== 0 && href.indexOf(D.BASE + "?") !== 0) return;
     e.preventDefault();
     D.go(href);
@@ -443,15 +442,15 @@ D.bindTheme = function () {
 // The server redirects a refused sign-in to /queue?e=<code>; the text is
 // fixed here, nothing from the URL is shown.
 D.LOGIN_ERRORS = {
-  denied: "Sign-in was cancelled in Intercom.",
+  denied: "Sign-in was cancelled.",
   expired: "That sign-in link expired or was already used. Try again.",
-  config: "Sign-in is not set up yet. An admin finishes it in Discord: /intercom \\u2192 Queue.",
-  error: "Intercom did not confirm the sign-in. Try again in a minute.",
-  unverified: "Your Intercom email address is not verified. Verify it in Intercom, then try again.",
-  workspace: "That Intercom account belongs to a different workspace.",
-  seat: "Only teammates with an Intercom inbox seat can use the queue."
+  config: "Sign-in is not set up yet. An admin finishes it in /config.",
+  error: "The sign-in did not complete. Try again in a minute.",
+  unverified: "Your account's email address is not verified.",
+  group: "Your account is not allowed to open the Intercom Queue."
 };
 D.showLogin = function (j) {
+  if (areaArrival("queue", false, !!(j && j.ready))) return;
   D.q("app").hidden = true; D.q("expired").hidden = true;
   D.q("login").hidden = false;
   var code = "";
@@ -497,7 +496,7 @@ D.startApp = function () {
 D.boot = function () {
   D.api("status", {}).then(function (res) {
     var j = res.j || {};
-    if (j.state === "active") { D.startApp(); return; }
+    if (j.state === "active") { if (areaArrival("queue", true)) return; mountAreaSwitch(j.areas); D.startApp(); return; }
     if (j.state === "login") { D.showLogin(j); return; }
     D.showExpired();
   }).catch(function () { setTimeout(D.boot, 5000); });

@@ -1,13 +1,19 @@
+process.env.STRIPE_SECRET_KEY ??= "sk_test_queue_auth_spec";
+process.env.DATABASE_URL ??= "postgres://queue-auth-spec";
+process.env.DISCORD_TOKEN ??= "queue-auth-spec-discord";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { QueueAuth, type QueueAuthSettings, type QueueRefusalAudit } from "../QueueAuth";
 import { QueueSessions, type QueueSessionDb } from "../QueueSessions";
 import type { QueueTeammate } from "../QueueData";
+import type { OidcClient, OidcIdentity, OidcRefreshResult } from "../../auth/oidc/OidcClient";
+import { encryptSecret } from "../../util/crypto";
 
-// "Sign in with Intercom": the state is single-use and bound to the pre-login
-// cookie, the identity must be verified, in our workspace and seated, the
-// OAuth token never leaves the exchange, and a session dies when the teammate
-// does. Intercom and the database are fakes.
+// The queue's side of the shared sign-in: the group that admits a person, the
+// session the callback creates, the five-minute re-check at the provider, and
+// the Intercom teammate id looked up by email. The provider and the database
+// are fakes.
 
 type Row = Record<string, unknown> & { id: string };
 
@@ -64,209 +70,164 @@ function fakeDb(): { db: QueueSessionDb; rows: Map<string, Row> } {
 
 const NOW = 2_000_000_000_000;
 
-function setup(opts: { me?: Record<string, unknown>; tokenStatus?: number; ready?: boolean; enabled?: boolean } = {}) {
+function identity(over: Partial<OidcIdentity> = {}): OidcIdentity {
+  return { sub: "42", email: "ada@example.test", emailVerified: true, name: "Ada", groups: ["App: Intercom Queue"], authTime: NOW / 1000, ...over };
+}
+
+function setup(opts: { enabled?: boolean } = {}) {
   let now = NOW;
-  const state = { enabled: opts.enabled ?? true, ready: opts.ready ?? true, epoch: 0 };
+  const state = { enabled: opts.enabled ?? true, epoch: 0 };
   const settings: QueueAuthSettings = {
     queueEnabled: () => state.enabled,
-    queueReady: () => state.ready,
-    queueOauthClientId: () => "client-123",
-    queueOauthClientSecret: () => "secret-xyz-123",
     queueEpoch: () => state.epoch,
-    intercomRegion: () => "us",
-    resolvedPublicBaseUrl: () => "https://bot.example.com/",
+    authentikGroups: () => ({ support: "App: Support Dashboard", queue: "App: Intercom Queue", admin: "App: Support Admin", operator: "App: Billing Operator" }),
   };
-  const teammates = new Map<string, QueueTeammate>([["11", { id: "11", name: "Ada", seated: true, away: false, bot: false }]]);
+  const teammates = new Map<string, QueueTeammate>([
+    ["ada@example.test", { id: "11", name: "Ada", email: "ada@example.test", seated: true, away: false, bot: false }],
+  ]);
   const directory = {
     down: false,
-    async seatedTeammate(id: string) {
+    async seatedTeammateByEmail(email: string) {
       if (directory.down) throw new Error("intercom down");
-      return teammates.get(id) ?? null;
-    },
-    async workspaceIdCode() {
-      return "abcd1234";
+      return teammates.get(email.toLowerCase()) ?? null;
     },
   };
+  const provider: { next: OidcRefreshResult; calls: Array<{ refresh: string; sub: string }> } = {
+    next: { ok: true, identity: identity(), refreshToken: "rt-next" },
+    calls: [],
+  };
+  const oidc = {
+    refresh: async (refresh: string, sub: string) => {
+      provider.calls.push({ refresh, sub });
+      return provider.next;
+    },
+  } as unknown as OidcClient;
   const { db, rows } = fakeDb();
   const sessions = new QueueSessions(db, () => now);
   const audits: QueueRefusalAudit[] = [];
-  const calls: Array<{ url: string; init: RequestInit }> = [];
-  const me = opts.me ?? { id: 11, name: "Ada", email: "ada@example.test", email_verified: true, app: { id_code: "abcd1234" } };
-  const fetchFn = async (url: string, init: RequestInit): Promise<Response> => {
-    calls.push({ url, init });
-    if (url.endsWith("/auth/eagle/token")) {
-      const status = opts.tokenStatus ?? 200;
-      return new Response(JSON.stringify(status === 200 ? { token_type: "Bearer", access_token: "user-token-1" } : { error: "bad" }), { status });
-    }
-    if (url.endsWith("/me")) return new Response(JSON.stringify(me), { status: 200 });
-    return new Response("{}", { status: 404 });
-  };
-  const auth = new QueueAuth(settings, directory, sessions, (e) => audits.push(e), fetchFn, () => now);
-  return { auth, state, teammates, directory, rows, audits, calls, advance: (ms: number) => (now += ms) };
+  const auth = new QueueAuth(settings, directory, sessions, (e) => audits.push(e), oidc, () => now);
+  return { auth, state, teammates, directory, provider, rows, audits, advance: (ms: number) => (now += ms) };
 }
 
-function cookieValue(setCookies: string[], name: string): string {
-  const c = setCookies.find((x) => x.startsWith(`${name}=`));
-  assert.ok(c, `cookie ${name}`);
-  return c.slice(name.length + 1).split(";")[0];
+async function signIn(auth: QueueAuth, who: OidcIdentity = identity()): Promise<string> {
+  return auth.createSession(who, encryptSecret("rt-first"), { ip: "1.2.3.4", ua: "UA" });
 }
 
-function startFlow(auth: QueueAuth): { state: string; nonce: string } {
-  const r = auth.start();
-  assert.equal(r.status, 302);
-  if (r.status !== 302) throw new Error("unreachable");
-  const url = new URL(r.location);
-  return { state: url.searchParams.get("state")!, nonce: cookieValue(r.setCookies, "__Host-queue-oauth") };
-}
-
-test("start: 404 while off, the config error while not ready, else Intercom's consent page", () => {
-  assert.equal(setup({ enabled: false }).auth.start().status, 404);
-  const notReady = setup({ ready: false }).auth.start();
-  assert.deepEqual(notReady, { status: 302, location: "/queue?e=config", setCookies: [] });
-
+test("admission: only the queue group opens the queue", () => {
   const { auth } = setup();
-  const r = auth.start();
-  assert.equal(r.status, 302);
-  if (r.status !== 302) return;
-  const url = new URL(r.location);
-  assert.equal(url.origin + url.pathname, "https://app.intercom.com/oauth");
-  assert.equal(url.searchParams.get("client_id"), "client-123");
-  assert.equal(url.searchParams.get("redirect_uri"), "https://bot.example.com/queue/oauth/callback");
-  assert.ok((url.searchParams.get("state") ?? "").length >= 30);
-  const cookie = r.setCookies[0];
-  assert.match(cookie, /^__Host-queue-oauth=[A-Za-z0-9_-]+; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=600$/);
+  assert.equal(auth.admits(identity()), true);
+  assert.equal(auth.admits(identity({ groups: ["App: Support Dashboard"] })), false);
+  assert.equal(auth.admits(identity({ groups: [] })), false);
+  assert.equal(auth.enabled(), true);
+  assert.equal(setup({ enabled: false }).auth.enabled(), false);
 });
 
-test("callback: a verified teammate of our workspace gets a session; the OAuth token is used once and dropped", async () => {
-  const { auth, rows, calls, audits } = setup();
-  const { state, nonce } = startFlow(auth);
-  const r = await auth.callback({ code: "auth-code-1", state }, nonce, { ip: "1.2.3.4", ua: "UA" });
-  assert.equal(r.status, 302);
-  if (r.status !== 302) return;
-  assert.equal(r.location, "/queue");
-  const session = cookieValue(r.setCookies, "__Host-queue");
-  assert.ok(session.length > 30);
-  assert.ok(r.setCookies.some((c) => c.startsWith("__Host-queue-oauth=;") && c.includes("Max-Age=0")), "the state cookie is cleared");
+test("a session stores the subject and the email, only the hash of its token, and the refresh token encrypted", async () => {
+  const { auth, rows } = setup();
+  const cookie = await signIn(auth);
   assert.equal(rows.size, 1);
   const row = [...rows.values()][0];
-  assert.equal(row.adminId, "11");
-  assert.notEqual(row.id, session, "only the hash is stored");
-  assert.ok(!JSON.stringify(row).includes("user-token-1"), "the OAuth token is never stored");
+  assert.equal(row.adminId, "42");
+  assert.equal(row.adminName, "ada@example.test");
+  assert.equal(row.email, "ada@example.test");
+  assert.notEqual(row.id, cookie);
+  assert.ok(String(row.refreshToken).startsWith("enc:"));
+  assert.ok(!JSON.stringify(row).includes("rt-first"));
+});
 
-  const exchange = calls.find((c) => c.url === "https://api.intercom.io/auth/eagle/token")!;
-  const body = new URLSearchParams(String(exchange.init.body));
-  assert.equal(body.get("code"), "auth-code-1");
-  assert.equal(body.get("client_id"), "client-123");
-  assert.equal(body.get("client_secret"), "secret-xyz-123");
-  const me = calls.find((c) => c.url === "https://api.intercom.io/me")!;
-  assert.equal((me.init.headers as Record<string, string>).Authorization, "Bearer user-token-1");
-  assert.equal(audits.length, 0);
-
-  const actor = await auth.authenticate(session);
+test("authenticate: the actor's adminId is the Intercom teammate with the same email", async () => {
+  const { auth } = setup();
+  const cookie = await signIn(auth);
+  const actor = await auth.authenticate(cookie);
   assert.equal(actor?.adminId, "11");
-  assert.equal(actor?.name, "Ada");
+  assert.equal(actor?.name, "ada@example.test");
 });
 
-test("callback: a replayed or foreign state is refused and audited", async () => {
-  const { auth, audits } = setup();
-  const { state, nonce } = startFlow(auth);
-  const first = await auth.callback({ code: "c1", state }, nonce, {});
-  assert.equal(first.status === 302 && first.location, "/queue");
-  const replay = await auth.callback({ code: "c1", state }, nonce, {});
-  assert.equal(replay.status === 302 && replay.location, "/queue?e=expired");
-  assert.equal(audits.length, 1);
-
-  // A state started in another browser (no matching cookie).
-  const other = startFlow(auth);
-  const csrf = await auth.callback({ code: "c2", state: other.state }, "attacker-nonce", { ip: "9.9.9.9" });
-  assert.equal(csrf.status === 302 && csrf.location, "/queue?e=expired");
-  assert.equal(audits[1].ip, "9.9.9.9");
+test("authenticate: without a matching teammate, or with Intercom down, the adminId falls back to the subject", async () => {
+  const { auth, teammates, directory } = setup();
+  const cookie = await signIn(auth);
+  teammates.clear();
+  assert.equal((await auth.authenticate(cookie))?.adminId, "42");
+  teammates.set("ada@example.test", { id: "11", name: "Ada", email: "ada@example.test", seated: true, away: false, bot: false });
+  directory.down = true;
+  assert.equal((await auth.authenticate(cookie))?.adminId, "42");
 });
 
-test("callback: an expired state is refused", async () => {
-  const { auth, advance } = setup();
-  const { state, nonce } = startFlow(auth);
-  advance(11 * 60_000);
-  const r = await auth.callback({ code: "c", state }, nonce, {});
-  assert.equal(r.status === 302 && r.location, "/queue?e=expired");
-});
-
-test("callback: Cancel on Intercom's screen is not audited", async () => {
-  const { auth, audits } = setup();
-  const r = await auth.callback({ error: "access_denied" }, "", {});
-  assert.equal(r.status === 302 && r.location, "/queue?e=denied");
-  assert.equal(audits.length, 0);
-});
-
-for (const [name, me, code] of [
-  ["an unverified email", { id: 11, name: "Ada", email: "a@x.test", email_verified: false, app: { id_code: "abcd1234" } }, "unverified"],
-  ["another workspace", { id: 11, name: "Ada", email: "a@x.test", email_verified: true, app: { id_code: "zzzz9999" } }, "workspace"],
-  ["a teammate without a seat", { id: 13, name: "Lite", email: "l@x.test", email_verified: true, app: { id_code: "abcd1234" } }, "seat"],
-] as const) {
-  test(`callback: ${name} is refused with an audit naming them`, async () => {
-    const { auth, audits, rows } = setup({ me });
-    const { state, nonce } = startFlow(auth);
-    const r = await auth.callback({ code: "c", state }, nonce, { ip: "5.5.5.5" });
-    assert.equal(r.status === 302 && r.location, `/queue?e=${code}`);
-    assert.equal(rows.size, 0);
-    assert.equal(audits.length, 1);
-    assert.equal(audits[0].teammate?.name, me.name);
-    assert.ok(!JSON.stringify(audits[0]).includes("user-token-1"));
-  });
-}
-
-test("callback: a failed token exchange is an error, not a session", async () => {
-  const { auth, rows } = setup({ tokenStatus: 400 });
-  const { state, nonce } = startFlow(auth);
-  const r = await auth.callback({ code: "c", state }, nonce, {});
-  assert.equal(r.status === 302 && r.location, "/queue?e=error");
+test("authenticate: a session of the former sign-in (no refresh token) is ended", async () => {
+  const { auth, rows } = setup();
+  const cookie = await auth.createSession(identity(), null, {});
+  assert.equal(rows.size, 1);
+  assert.equal(await auth.authenticate(cookie), null);
   assert.equal(rows.size, 0);
 });
 
-test("callback: a malformed code never reaches Intercom", async () => {
-  const { auth, calls } = setup();
-  const { state, nonce } = startFlow(auth);
-  const r = await auth.callback({ code: "a b<c>", state }, nonce, {});
-  assert.equal(r.status === 302 && r.location, "/queue?e=error");
-  assert.equal(calls.length, 0);
+test("re-check: within five minutes the provider is not asked; after, it is, and the refresh token is rotated", async () => {
+  const { auth, provider, advance, rows } = setup();
+  const cookie = await signIn(auth);
+  advance(4 * 60_000);
+  assert.ok(await auth.authenticate(cookie));
+  assert.equal(provider.calls.length, 0);
+  advance(2 * 60_000);
+  assert.ok(await auth.authenticate(cookie));
+  assert.equal(provider.calls.length, 1);
+  assert.deepEqual(provider.calls[0], { refresh: "rt-first", sub: "42" });
+  const row = [...rows.values()][0];
+  assert.ok(String(row.refreshToken).startsWith("enc:"));
+  assert.ok((row.lastVerifiedAt as Date).getTime() > NOW);
 });
 
-test("sessions: re-verified every few minutes; a removed teammate is signed out", async () => {
-  const { auth, teammates, advance, rows } = setup();
-  const { state, nonce } = startFlow(auth);
-  const r = await auth.callback({ code: "c", state }, nonce, {});
-  if (r.status !== 302) return assert.fail();
-  const cookie = cookieValue(r.setCookies, "__Host-queue");
+test("re-check: leaving the group ends the session within the window", async () => {
+  const { auth, provider, advance, rows } = setup();
+  const cookie = await signIn(auth);
   advance(6 * 60_000);
-  teammates.delete("11");
+  provider.next = { ok: true, identity: identity({ groups: ["App: Support Dashboard"] }), refreshToken: null };
   assert.equal(await auth.authenticate(cookie), null);
-  assert.equal(rows.size, 0, "the session row is gone");
+  assert.equal(rows.size, 0);
 });
 
-test("sessions: Intercom down keeps a session for a grace period, then stops", async () => {
-  const { auth, directory, advance } = setup();
-  const { state, nonce } = startFlow(auth);
-  const r = await auth.callback({ code: "c", state }, nonce, {});
-  if (r.status !== 302) return assert.fail();
-  const cookie = cookieValue(r.setCookies, "__Host-queue");
-  directory.down = true;
+test("re-check: a refusal at the provider ends the session", async () => {
+  const { auth, provider, advance, rows } = setup();
+  const cookie = await signIn(auth);
+  advance(6 * 60_000);
+  provider.next = { ok: false, reason: "denied" };
+  assert.equal(await auth.authenticate(cookie), null);
+  assert.equal(rows.size, 0);
+});
+
+test("re-check: a provider that cannot be reached keeps the session for thirty minutes, then stops", async () => {
+  const { auth, provider, advance } = setup();
+  const cookie = await signIn(auth);
+  provider.next = { ok: false, reason: "unavailable" };
   advance(10 * 60_000);
   assert.equal((await auth.authenticate(cookie))?.adminId, "11");
   advance(25 * 60_000);
   assert.equal(await auth.authenticate(cookie), null);
 });
 
-test("sessions: an epoch bump signs everyone out; switching the queue off rejects every cookie", async () => {
-  const { auth, state: st } = setup();
-  const { state, nonce } = startFlow(auth);
-  const r = await auth.callback({ code: "c", state }, nonce, {});
-  if (r.status !== 302) return assert.fail();
-  const cookie = cookieValue(r.setCookies, "__Host-queue");
-  st.enabled = false;
+test("an epoch bump signs everyone out; switching the queue off rejects every cookie", async () => {
+  const { auth, state } = setup();
+  const cookie = await signIn(auth);
+  state.enabled = false;
   assert.equal(await auth.authenticate(cookie), null);
-  st.enabled = true;
+  state.enabled = true;
   assert.ok(await auth.authenticate(cookie));
-  st.epoch = 1;
+  state.epoch = 1;
   assert.equal(await auth.authenticate(cookie), null);
   assert.equal(await auth.authenticate("garbage"), null);
+  assert.equal(await auth.authenticate(""), null);
+});
+
+test("logout deletes the session", async () => {
+  const { auth, rows } = setup();
+  const cookie = await signIn(auth);
+  const actor = await auth.authenticate(cookie);
+  await auth.logout(actor!);
+  assert.equal(rows.size, 0);
+  assert.equal(await auth.authenticate(cookie), null);
+});
+
+test("a refusal is audited with the subject and the email", () => {
+  const { auth, audits } = setup();
+  auth.auditRefusal({ reason: "not in the group", email: "x@example.test", sub: "7", ip: "9.9.9.9" });
+  assert.deepEqual(audits, [{ reason: "not in the group", teammate: { id: "7", name: null, email: "x@example.test" }, ip: "9.9.9.9" }]);
 });

@@ -107,6 +107,7 @@ export interface QueueSnapshot {
 export interface QueueTeammate {
   id: string;
   name: string;
+  email: string | null;
   seated: boolean;
   away: boolean;
   bot: boolean; // Operator/Fin or the bridge's own admin
@@ -907,6 +908,7 @@ export class QueueData {
       teammates.set(a.id, {
         id: a.id,
         name,
+        email: a.email?.trim().toLowerCase() || null,
         seated: a.hasInboxSeat !== false,
         away: a.awayModeEnabled === true,
         bot: a.id === op || a.id === bridge || FIN_NAME_RE.test(name),
@@ -915,12 +917,14 @@ export class QueueData {
     return { teammates, teams: new Map(this.teams.list.map((t) => [t.id, t.name])) };
   }
 
-  // The teammate an Intercom sign-in resolved to, freshly checked: present in
-  // the workspace, holding an inbox seat, and a person. null = refused.
-  async seatedTeammate(adminId: string): Promise<QueueTeammate | null> {
+  // The Intercom teammate behind a verified email: present in the workspace,
+  // holding an inbox seat, and a person. null = no such teammate.
+  async seatedTeammateByEmail(email: string): Promise<QueueTeammate | null> {
+    const wanted = email.trim().toLowerCase();
+    if (!wanted) return null;
     const dir = await this.directory();
-    const t = dir.teammates.get(adminId);
-    return t && t.seated && !t.bot ? t : null;
+    for (const t of dir.teammates.values()) if (t.email === wanted && t.seated && !t.bot) return t;
+    return null;
   }
 
   // The bot's workspace id ("d7n4qsa4"). The sign-in check compares the

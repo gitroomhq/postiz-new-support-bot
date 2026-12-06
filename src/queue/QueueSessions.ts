@@ -15,8 +15,14 @@ const MAX_SESSIONS_GLOBAL = 200;
 
 export interface QueueSessionView {
   idHash: string;
+  // The sign-in subject at the identity provider (the column is called adminId).
   adminId: string;
   adminName: string;
+  email: string;
+  // The dashboard areas the person's groups open, comma separated.
+  areas: string;
+  // Encrypted; empty on a session of the former sign-in, which is refused.
+  refreshToken: string;
   lastVerifiedAt: Date;
   createdAt: Date;
 }
@@ -38,7 +44,16 @@ export class QueueSessions {
 
   // Returns the raw cookie token (it exists only in the Set-Cookie header from
   // here on).
-  async create(input: { adminId: string; adminName: string; epoch: number; ip?: string | null; ua?: string | null }): Promise<string> {
+  async create(input: {
+    adminId: string;
+    adminName: string;
+    email: string;
+    areas: string;
+    refreshToken: string | null;
+    epoch: number;
+    ip?: string | null;
+    ua?: string | null;
+  }): Promise<string> {
     await this.enforceCaps(input.adminId);
     const token = randomBytes(32).toString("base64url");
     const now = new Date(this.now());
@@ -47,6 +62,9 @@ export class QueueSessions {
         id: hashQueueToken(token),
         adminId: input.adminId,
         adminName: input.adminName.slice(0, 200),
+        email: input.email.slice(0, 200),
+        areas: input.areas.slice(0, 80),
+        refreshToken: input.refreshToken ?? "",
         epoch: input.epoch,
         uaFirst: input.ua?.slice(0, 300) ?? null,
         ipFirst: input.ip?.slice(0, 60) ?? null,
@@ -94,20 +112,23 @@ export class QueueSessions {
       entry.row = row;
       entry.cachedAt = now;
     }
-    return { idHash, adminId: row.adminId, adminName: row.adminName, lastVerifiedAt: row.lastVerifiedAt, createdAt: row.createdAt };
+    return { idHash, adminId: row.adminId, adminName: row.adminName, email: row.email, areas: row.areas, refreshToken: row.refreshToken, lastVerifiedAt: row.lastVerifiedAt, createdAt: row.createdAt };
   }
 
-  // The teammate was confirmed again (still in the workspace, still seated).
-  async markVerified(idHash: string, name: string): Promise<void> {
+  // The identity provider confirmed the person again; it may hand out a new
+  // refresh token.
+  async markVerified(idHash: string, update: { name: string; email: string; areas: string; refreshToken: string | null }): Promise<void> {
     const at = new Date(this.now());
+    const data = {
+      lastVerifiedAt: at,
+      adminName: update.name.slice(0, 200),
+      email: update.email.slice(0, 200),
+      areas: update.areas.slice(0, 80),
+      ...(update.refreshToken ? { refreshToken: update.refreshToken } : {}),
+    };
     const entry = this.cache.get(idHash);
-    if (entry) {
-      entry.row.lastVerifiedAt = at;
-      entry.row.adminName = name.slice(0, 200);
-    }
-    await this.prisma.queueSession
-      .updateMany({ where: { id: idHash }, data: { lastVerifiedAt: at, adminName: name.slice(0, 200) } })
-      .catch(() => this.cache.delete(idHash));
+    if (entry) Object.assign(entry.row, data);
+    await this.prisma.queueSession.updateMany({ where: { id: idHash }, data }).catch(() => this.cache.delete(idHash));
   }
 
   async delete(idHash: string): Promise<void> {

@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { QueuePanel, viewRequest } from "../QueuePanel";
+import { AreaMenus } from "../../auth/oidc/areas";
 import { renderQueueShell } from "../html/queueShell";
 import { queueClient } from "../html/queueClient";
-import { renderQueueNavigation } from "../html/queueNavigation";
+import { renderSignInNavigation } from "../../auth/oidc/navigationHtml";
 import { queueReadiness } from "../queueConfig";
 import { makeQueueHub } from "../../adminpanel/sections/queueHub";
 import type { QueueAuth, QueueActor } from "../QueueAuth";
@@ -14,8 +15,8 @@ import type { QueueExclusions } from "../../config/SettingsStore";
 // The /queue route object (kill switch, the session gate, request shaping),
 // the shell, readiness, and the web Queue hub's validation.
 
-test("OAuth navigation escapes destinations in the refresh and fallback link without running scripts", () => {
-  const html = renderQueueNavigation('/queue?e=error&x="/><script>alert(1)</script>', "nonce1");
+test("sign-in navigation escapes destinations in the refresh and fallback link without running scripts", () => {
+  const html = renderSignInNavigation('/queue?e=error&x="/><script>alert(1)</script>', "nonce1");
   assert.ok(!html.includes("<script>"));
   assert.ok(html.includes('content="0;url=/queue?e=error&amp;x=&quot;/&gt;&lt;script&gt;alert(1)&lt;/script&gt;"'));
   assert.ok(html.includes('href="/queue?e=error&amp;x=&quot;/&gt;&lt;script&gt;alert(1)&lt;/script&gt;"'));
@@ -25,8 +26,7 @@ test("OAuth navigation escapes destinations in the refresh and fallback link wit
 function readinessSettings(over: Partial<Record<string, unknown>> = {}) {
   return {
     queueEnabled: () => true,
-    queueOauthClientId: () => "client-123",
-    queueOauthClientSecret: () => "secret",
+    authentikConfigured: () => true,
     intercomConfigured: () => true,
     resolvedPublicBaseUrl: () => "https://bot.example.com",
     ...over,
@@ -55,7 +55,7 @@ function panel(opts: { enabled?: boolean; actor?: QueueActor | null } = {}) {
   return { p: new QueuePanel(settings, auth, views, 50), seen };
 }
 
-const ADA: QueueActor = { adminId: "11", name: "Ada", sessionIdHash: "h" };
+const ADA: QueueActor = { adminId: "11", name: "Ada", areas: ["queue"], sessionIdHash: "h" };
 
 test("off: the page and every endpoint answer 404", async () => {
   const { p } = panel({ enabled: false });
@@ -72,7 +72,7 @@ test("without a session only status answers (sign-in screen); everything else is
 
 test("with a session: status, view, action, logout and unknowns", async () => {
   const { p, seen } = panel({ actor: ADA });
-  assert.deepEqual((await p.api("status", "c", {})).json, { state: "active", name: "Ada" });
+  assert.deepEqual((await p.api("status", "c", {})).json, { state: "active", name: "Ada", areas: null });
   assert.equal((await p.api("view", "c", { page: "global" })).status, 200);
   assert.equal((await p.api("view", "c", { page: "nope" })).status, 404);
   assert.equal((await p.api("view", "c", { page: "../etc" })).status, 400);
@@ -98,6 +98,20 @@ test("viewRequest drops anything a hostile client might send", () => {
   assert.equal(viewRequest({ page: "global", since: 7 })?.since, null);
 });
 
+test("status carries the area menu of a person with more than one area, with the waiting count", async () => {
+  const withMenu = new QueuePanel(
+    { queueEnabled: () => true } as never,
+    { authenticate: async () => ({ ...ADA, areas: ["queue", "support", "panel"] }) } as never,
+    {} as never,
+    50,
+    new AreaMenus(async () => 12)
+  );
+  const json = (await withMenu.api("status", "c", {})).json as { areas: { current: string; items: Array<{ key: string; count?: number }> } };
+  assert.equal(json.areas.current, "queue");
+  assert.deepEqual(json.areas.items.map((i) => i.key), ["support", "queue", "panel"]);
+  assert.equal(json.areas.items[1].count, 12);
+});
+
 test("live updates: since waits for a change, unchanged answers small, refresh asks for a read", async () => {
   const { p, seen } = panel({ actor: ADA });
   assert.deepEqual((await p.api("view", "c", { page: "global", since: "abcd0123.7" })).json, { unchanged: true });
@@ -118,7 +132,7 @@ test("the shell parses, carries the nonce on both tags and has no leftover templ
   for (const id of ["login", "loginGo", "app", "nav", "content", "expired", "lock", "modal", "refreshbtn", "logout"]) {
     assert.match(html, new RegExp(`id="${id}"`), id);
   }
-  assert.match(html, /href="\/queue\/oauth\/start"/);
+  assert.match(html, /href="\/auth\/start\?app=queue"/);
 });
 
 test("the ticket lists' order: a flip is remembered in the browser and written into the link of a list opened without one", () => {
@@ -166,18 +180,14 @@ test("the ticket lists' order: a flip is remembered in the browser and written i
 
 test("readiness names what is missing and only offers https URLs", () => {
   const ok = queueReadiness(readinessSettings());
-  assert.deepEqual(ok, {
-    ok: true,
-    missing: [],
-    pageUrl: "https://bot.example.com/queue",
-    callbackUrl: "https://bot.example.com/queue/oauth/callback",
-  });
+  assert.deepEqual(ok, { ok: true, missing: [], pageUrl: "https://bot.example.com/queue" });
   const bad = queueReadiness(
-    readinessSettings({ queueOauthClientSecret: () => null, resolvedPublicBaseUrl: () => "http://bot.example.com" })
+    readinessSettings({ authentikConfigured: () => false, resolvedPublicBaseUrl: () => "http://bot.example.com" })
   );
   assert.equal(bad.ok, false);
-  assert.equal(bad.callbackUrl, null);
+  assert.equal(bad.pageUrl, null);
   assert.equal(bad.missing.length, 2);
+  assert.match(bad.missing[0], /sign-in/);
 });
 
 // ---- web Queue hub ----
@@ -185,25 +195,20 @@ test("readiness names what is missing and only offers https URLs", () => {
 function hubCtx() {
   const state = {
     enabled: false,
-    clientId: null as string | null,
-    secret: null as string | null,
+    configured: false,
     exclusions: { teams: [], tags: [], ticketTypes: [] } as QueueExclusions,
   };
   const audits: string[] = [];
   const settings = {
     queueEnabled: () => state.enabled,
-    queueOauthClientId: () => state.clientId,
-    queueOauthClientSecret: () => state.secret,
+    authentikConfigured: () => state.configured,
     intercomConfigured: () => true,
     resolvedPublicBaseUrl: () => "https://bot.example.com",
     queueFinCountsAsReply: () => false,
     queueNotesCountAsReply: () => false,
     queueExclusions: () => state.exclusions,
-    secretState: () => (state.secret ? "local" : "none"),
     updateQueue: async (d: Record<string, unknown>) => {
       if (d.queueEnabled !== undefined) state.enabled = d.queueEnabled as boolean;
-      if (d.queueOauthClientId !== undefined) state.clientId = d.queueOauthClientId as string | null;
-      if (d.queueOauthClientSecret !== undefined) state.secret = d.queueOauthClientSecret as string | null;
       if (d.queueExclusions !== undefined) state.exclusions = d.queueExclusions as QueueExclusions;
     },
   };
@@ -222,19 +227,16 @@ function hubCtx() {
   return { hub, ctx, state, audits, signedOut: () => signedOut };
 }
 
-test("web hub: the secret is write-only, blank keeps it, none clears it, junk is refused", async () => {
-  const { hub, ctx, state, audits } = hubCtx();
+test("web hub: holds no sign-in credentials and says the sign-in is not set up until it is", async () => {
+  const { hub, ctx, state } = hubCtx();
   const sections = await hub.buildSections(ctx, {});
-  const secretField = sections[0].fields.find((f) => f.key === "queueOauthClientSecret");
-  assert.ok(secretField && secretField.type === "text" && secretField.value === "");
-  assert.equal((await hub.save(ctx, { section: "queue", field: "queueOauthClientSecret", value: "good-secret-123" })).ok, true);
-  assert.equal(state.secret, "good-secret-123");
-  assert.equal((await hub.save(ctx, { section: "queue", field: "queueOauthClientSecret", value: "" })).ok, true);
-  assert.equal(state.secret, "good-secret-123", "blank keeps");
-  assert.equal((await hub.save(ctx, { section: "queue", field: "queueOauthClientSecret", value: "has spaces in it" })).ok, false);
-  assert.equal((await hub.save(ctx, { section: "queue", field: "queueOauthClientSecret", value: "none" })).ok, true);
-  assert.equal(state.secret, null);
-  assert.ok(audits.every((a) => !a.includes("good-secret-123")), "the secret never reaches the audit trail");
+  assert.ok(sections[0].fields.every((f) => !/oauth|secret|clientid/i.test(f.key)), "no credential fields");
+  assert.equal(sections[0].notice?.kind, "warn");
+  assert.match(sections[0].notice!.text, /sign-in/i);
+  state.enabled = true;
+  state.configured = true;
+  const ready = await hub.buildSections(ctx, {});
+  assert.equal(ready[0].notice, undefined);
 });
 
 test("web hub: exclusions accept only ids Intercom lists, and only Customer ticket types are offered", async () => {

@@ -3,12 +3,13 @@ import { dashboardCss } from "../../dashboard/html/styles";
 import { clientCore } from "../../dashboard/html/clientCore";
 import { clientBlocks } from "../../dashboard/html/clientBlocks";
 import { clientModal } from "../../dashboard/html/clientModal";
+import { areaSwitchJs } from "../../dashboard/html/clientAreas";
 import { queueClient } from "./queueClient";
 
 // Self-contained HTML shell for the Intercom Queue (/queue). Same substrate as
 // the dashboard: inline CSS + vanilla JS under a per-response CSP nonce, zero
 // external requests, and the dashboard's own theme and block renderer, so the
-// two pages share one look. The queue has its own sign-in (Intercom OAuth),
+// two pages share one look. The queue has its own session,
 // its own cookie and its own sidebar.
 
 export function renderQueueShell(ctx: { nonce: string }): string {
@@ -37,10 +38,10 @@ ${queueCss()}
 <div id="login" class="overlay" hidden>
   <div class="card logincard">
     <h2>Intercom Queue</h2>
-    <p class="muted">Tickets waiting on a reply from the team. Sign in with your Intercom account.</p>
+    <p class="muted">Tickets waiting on a reply from the team. Sign in with your Postiz account.</p>
     <div id="loginErr" class="error" hidden></div>
-    <a class="btn primary wide" id="loginGo" href="/queue/oauth/start" hidden>Sign in with Intercom</a>
-    <p class="muted small" id="loginNotReady" hidden>Sign-in is not set up yet. An admin finishes it in Discord: /intercom → Queue.</p>
+    <a class="btn primary wide" id="loginGo" href="/auth/start?app=queue" hidden>Sign in</a>
+    <p class="muted small" id="loginNotReady" hidden>Sign-in is not set up yet. An admin finishes it in /config.</p>
   </div>
 </div>
 <div id="app" hidden>
@@ -70,7 +71,6 @@ ${queueCss()}
   <div class="summary" id="modalSummary"></div>
   <p class="muted" id="modalQueue" hidden></p>
   <div id="modalInputs"></div>
-  <div id="modalReverse" hidden><input type="text" id="reverseCode" autocomplete="off"></div>
   <div id="modalConfirm" hidden>
     <label>Type CONFIRM to proceed</label>
     <input type="text" id="confirmWord" autocomplete="off">
@@ -87,6 +87,7 @@ ${queueCss()}
 ${clientCore}
 ${clientBlocks}
 ${clientModal}
+${areaSwitchJs}
 ${queueClient}
 })();
 </script>
