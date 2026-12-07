@@ -101,7 +101,10 @@ export class QueueAuth implements SignInPort {
     let email = session.email;
     let areas = unpackAreas(session.areas);
     if (age > RECHECK_EVERY_MS) {
-      const check = await recheckWithProvider(this.oidc, session.refreshToken, session.adminId);
+      const check = await recheckWithProvider(this.oidc, session.refreshToken, session.adminId, {
+        key: session.idHash,
+        reread: async () => (await this.sessions.get(cookie, this.settings.queueEpoch()))?.refreshToken ?? null,
+      });
       if (check.kind === "unavailable") {
         if (age > RECHECK_GRACE_MS) return null;
       } else if (check.kind === "ended" || !this.admits(check.identity)) {

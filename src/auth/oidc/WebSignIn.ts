@@ -190,7 +190,7 @@ export class WebSignIn {
     }
 
     if (pending.stepUp) {
-      const fresh = this.now() - identity.authTime * 1000 < STEP_UP_WINDOW_MS;
+      const fresh = identity.authTimeClaim === true && this.now() - identity.authTime * 1000 < STEP_UP_WINDOW_MS;
       const cookie = cookies[port.cookieName] ?? "";
       if (!fresh || !cookie || !(await port.confirmSession!(cookie, identity))) {
         return refuse("stepup", { reason: "The confirmation did not match the signed-in session.", identity });
@@ -237,14 +237,46 @@ export type Recheck =
   | { kind: "ended" }
   | { kind: "unavailable" };
 
+export interface RecheckOptions {
+  // The session's id hash. Re-checks of one session share one provider call:
+  // refresh tokens rotate, so a second parallel use would be refused and end
+  // a session that is fine.
+  key?: string;
+  // The refresh token the session row holds now (stored form; null when the
+  // row is gone). Read after a refusal: a parallel request in another process
+  // may have stored the rotated token meanwhile.
+  reread?: () => Promise<string | null>;
+}
+
+const inFlight = new Map<string, Promise<Recheck>>();
+
 // Asks the provider about a signed-in person with the refresh token their
 // session holds (stored encrypted).
-export async function recheckWithProvider(oidc: OidcClient, storedRefresh: string | null, sub: string): Promise<Recheck> {
-  const refresh = storedRefresh ? decryptSecret(storedRefresh) : null;
-  if (!refresh) return { kind: "ended" };
-  const r = await oidc.refresh(refresh, sub);
-  if (!r.ok) return r.reason === "denied" ? { kind: "ended" } : { kind: "unavailable" };
-  return { kind: "ok", identity: r.identity, refreshToken: r.refreshToken ? encryptSecret(r.refreshToken) : null };
+export function recheckWithProvider(oidc: OidcClient, storedRefresh: string | null, sub: string, opts: RecheckOptions = {}): Promise<Recheck> {
+  const { key } = opts;
+  if (!key) return recheckOnce(oidc, storedRefresh, sub, opts);
+  const running = inFlight.get(key);
+  if (running) return running;
+  const p = recheckOnce(oidc, storedRefresh, sub, opts).finally(() => {
+    if (inFlight.get(key) === p) inFlight.delete(key);
+  });
+  inFlight.set(key, p);
+  return p;
+}
+
+async function recheckOnce(oidc: OidcClient, storedRefresh: string | null, sub: string, opts: RecheckOptions): Promise<Recheck> {
+  let used = storedRefresh;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const refresh = used ? decryptSecret(used) : null;
+    if (!refresh) return { kind: "ended" };
+    const r = await oidc.refresh(refresh, sub);
+    if (r.ok) return { kind: "ok", identity: r.identity, refreshToken: r.refreshToken ? encryptSecret(r.refreshToken) : null };
+    if (r.reason !== "denied") return { kind: "unavailable" };
+    const current = attempt === 0 && opts.reread ? await opts.reread().catch(() => null) : null;
+    if (!current || current === used) return { kind: "ended" };
+    used = current;
+  }
+  return { kind: "ended" };
 }
 
 // Only a path inside the page's own prefix: no scheme, no host, no backslash.

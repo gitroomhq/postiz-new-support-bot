@@ -200,6 +200,7 @@ test("the code exchange sends the verifier and the client secret and returns the
     name: "Ada",
     groups: ["App: Support Dashboard"],
     authTime: NOW_S,
+    authTimeClaim: true,
   });
   assert.equal(out.refreshToken, "rt-1");
 });
@@ -330,6 +331,51 @@ test("recheckWithProvider maps the outcomes a session cares about", async () => 
   assert.deepEqual(await recheckWithProvider(c, stored, "42"), { kind: "ended" });
   p.token = () => "throw";
   assert.deepEqual(await recheckWithProvider(c, stored, "42"), { kind: "unavailable" });
+});
+
+test("re-checks of one session share one provider call", async () => {
+  let calls = 0;
+  const oidc = {
+    refresh: async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 10));
+      return { ok: true, identity: { sub: "42", email: "ada@example.com", emailVerified: true, name: "Ada", groups: [], authTime: 0 }, refreshToken: "rt-2" };
+    },
+  } as unknown as OidcClient;
+  const stored = encryptSecret("rt-1");
+  const [a, b] = await Promise.all([
+    recheckWithProvider(oidc, stored, "42", { key: "sess-1" }),
+    recheckWithProvider(oidc, stored, "42", { key: "sess-1" }),
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(a.kind, "ok");
+  assert.equal(b.kind, "ok");
+  await recheckWithProvider(oidc, stored, "42", { key: "sess-1" });
+  assert.equal(calls, 2, "a later re-check asks again");
+  await Promise.all([recheckWithProvider(oidc, stored, "42", { key: "sess-2" }), recheckWithProvider(oidc, stored, "42", { key: "sess-3" })]);
+  assert.equal(calls, 4, "other sessions are not held up");
+});
+
+test("a refusal with a rotated token in the row retries with it; a row that did not change ends the session", async () => {
+  const used: string[] = [];
+  const oidc = {
+    refresh: async (rt: string) => {
+      used.push(rt);
+      return rt === "rt-new" ? { ok: true, identity: { sub: "42", email: "a@example.com", emailVerified: true, name: null, groups: [], authTime: 0 }, refreshToken: "rt-newer" } : { ok: false, reason: "denied" };
+    },
+  } as unknown as OidcClient;
+  const old = encryptSecret("rt-old");
+  const rotated = encryptSecret("rt-new");
+
+  const kept = await recheckWithProvider(oidc, old, "42", { reread: async () => rotated });
+  assert.equal(kept.kind, "ok");
+  assert.deepEqual(used, ["rt-old", "rt-new"]);
+
+  used.length = 0;
+  assert.deepEqual(await recheckWithProvider(oidc, old, "42", { reread: async () => old }), { kind: "ended" });
+  assert.deepEqual(await recheckWithProvider(oidc, old, "42", { reread: async () => null }), { kind: "ended" });
+  assert.deepEqual(await recheckWithProvider(oidc, old, "42", { reread: async () => { throw new Error("db"); } }), { kind: "ended" });
+  assert.equal(used.length, 3, "one provider call each, no retry");
 });
 
 // ---- helpers ----
@@ -574,6 +620,9 @@ test("a confirmation needs a sign-in younger than the window and the page's own 
 
   const stale = await confirm({ auth_time: NOW_S - 3600 }, { "__Host-support": "live-cookie" });
   assert.equal(stale.status === 302 && stale.location, "/support?e=stepup");
+
+  const noClaim = await confirm({ auth_time: undefined }, { "__Host-support": "live-cookie" });
+  assert.equal(noClaim.status === 302 && noClaim.location, "/support?e=stepup", "the issue time alone is no proof of a fresh login");
 
   const noSession = await confirm({ auth_time: NOW_S }, {});
   assert.equal(noSession.status === 302 && noSession.location, "/support?e=stepup");

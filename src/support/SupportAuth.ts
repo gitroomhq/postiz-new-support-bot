@@ -79,7 +79,10 @@ export class SupportAuth implements SignInPort {
     let name = session.email || session.name;
     let areas = unpackAreas(session.areas);
     if (age > RECHECK_EVERY_MS) {
-      const check = await recheckWithProvider(this.oidc, session.refreshToken, session.subject);
+      const check = await recheckWithProvider(this.oidc, session.refreshToken, session.subject, {
+        key: session.idHash,
+        reread: async () => (await this.sessions.get(cookie, this.settings.supportDashEpoch()))?.refreshToken ?? null,
+      });
       if (check.kind === "unavailable") {
         if (age > RECHECK_GRACE_MS) return null;
         return { id: session.subject, name, areas, sessionIdHash: session.idHash };

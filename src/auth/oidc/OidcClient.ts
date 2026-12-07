@@ -27,6 +27,8 @@ export interface OidcIdentity {
   // Seconds since the epoch when the person last proved who they are to the
   // provider (the auth_time claim, else the token's issue time).
   authTime: number;
+  // True when the provider stated auth_time itself (the issue time is no proof of a fresh login).
+  authTimeClaim?: boolean;
 }
 
 export interface OidcTokens {
@@ -276,5 +278,6 @@ export function identityFrom(claims: Claims): OidcIdentity {
     name: str(claims.name, 200) ?? str(claims.preferred_username, 200),
     groups,
     authTime,
+    authTimeClaim: typeof claims.auth_time === "number",
   };
 }
