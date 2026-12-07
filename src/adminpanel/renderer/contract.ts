@@ -181,6 +181,9 @@ export type AdminSessionUiState = "locked" | "active" | "expired";
 export interface SaveResult {
   ok: boolean;
   error?: string;
+  // The change needs a sign-in at the provider from the last few minutes; the
+  // page sends the person there and back.
+  needsStepUp?: boolean;
   fieldErrors?: Record<string, string>;
   view?: HubView; // fresh view so side effects re-render
 }
@@ -188,6 +191,7 @@ export interface ActionResult {
   ok: boolean;
   text?: string;
   error?: string;
+  needsStepUp?: boolean;
   fieldErrors?: Record<string, string>;
   view?: HubView;
 }

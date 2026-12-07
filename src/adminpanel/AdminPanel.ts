@@ -17,7 +17,14 @@ export type AdminAuditFn = (actor: AdminActor, change: string) => Promise<void>;
 
 // The billing dashboard's session verifier, as much of it as this panel needs.
 export interface SharedPanelAuth {
-  authenticate(cookie: string): Promise<{ actor: { id: string; name: string; isAdmin: boolean; areas?: AreaKey[] } } | null>;
+  authenticate(cookie: string): Promise<{ actor: { id: string; name: string; isAdmin: boolean; areas?: AreaKey[] }; stepUpFresh?: () => boolean } | null>;
+}
+
+interface AdminSession {
+  id: string;
+  name: string;
+  areas: AreaKey[];
+  stepUpFresh: () => boolean;
 }
 
 // The server half of the web /config: it lives inside the /panel surface and
@@ -45,10 +52,12 @@ export class AdminPanel {
     this.shared = auth;
   }
 
-  private async session(cookie: string): Promise<{ id: string; name: string; areas: AreaKey[] } | null> {
+  private async session(cookie: string): Promise<AdminSession | null> {
     if (!this.shared || !cookie) return null;
     const auth = await this.shared.authenticate(cookie).catch(() => null);
-    return auth && auth.actor.isAdmin ? { id: auth.actor.id, name: auth.actor.name, areas: auth.actor.areas ?? [] } : null;
+    return auth && auth.actor.isAdmin
+      ? { id: auth.actor.id, name: auth.actor.name, areas: auth.actor.areas ?? [], stepUpFresh: () => auth.stepUpFresh?.() === true }
+      : null;
   }
 
   // GET /panel/config: the shell for a signed-in admin; without one, a pointer
@@ -124,7 +133,7 @@ export class AdminPanel {
   }
 
   private async buildView(
-    session: { id: string; name: string },
+    session: AdminSession,
     hub: string,
     tab?: string,
     scope?: string,
@@ -146,12 +155,13 @@ export class AdminPanel {
     return undefined;
   }
 
-  private ctxFor(session: { id: string; name: string }): AdminHubContext {
+  private ctxFor(session: AdminSession): AdminHubContext {
     const actor: AdminActor = { id: session.id, name: session.name, guildId: this.guildId() };
     return {
       settings: this.settingsStore,
       guild: this.guild,
       actor,
+      stepUpFresh: session.stepUpFresh,
       audit: async (change: string) => {
         try {
           if (this.audit) await this.audit(actor, change);

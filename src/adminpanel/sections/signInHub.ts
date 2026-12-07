@@ -1,5 +1,5 @@
 import { ActionResult, Section, SaveResult } from "../renderer/contract";
-import { AdminHubContext, HubModule, SaveRequest, asBool, asString } from "./types";
+import { AdminHubContext, HubModule, NEEDS_STEP_UP, SaveRequest, asBool, asString } from "./types";
 import { CALLBACK_PATH, httpsBase } from "../../auth/oidc/WebSignIn";
 
 // Sign-in hub (config group): the identity provider every web page signs in
@@ -111,6 +111,7 @@ export function makeSignInHub(): HubModule {
 
     async save(ctx: AdminHubContext, req: SaveRequest): Promise<SaveResult> {
       const s = ctx.settings;
+      if (req.field !== "dashboardEnabled" && !ctx.stepUpFresh()) return NEEDS_STEP_UP;
       switch (req.field) {
         case "dashboardEnabled": {
           const on = asBool(req.value);

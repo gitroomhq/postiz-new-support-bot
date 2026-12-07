@@ -135,6 +135,10 @@ ${areaSwitchJs}
 
   function handle(res) {
     if (res.status === 401 || (res.j && res.j.state === "expired")) { showExpired(); return null; }
+    if (res.j && res.j.needsStepUp) {
+      location.href = "/auth/start?app=panel&confirm=1&to=" + encodeURIComponent(location.pathname + location.search + location.hash);
+      return null;
+    }
     return res.j;
   }
 

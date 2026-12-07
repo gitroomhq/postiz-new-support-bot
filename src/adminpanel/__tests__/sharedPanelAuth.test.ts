@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+process.env.STRIPE_SECRET_KEY ??= "sk_test_shared_panel_auth_spec";
+process.env.DATABASE_URL ??= "postgres://shared-panel-auth-spec";
+process.env.DISCORD_TOKEN ??= "shared-panel-auth-spec-discord";
+
 import { AdminPanel } from "../AdminPanel";
+import { makeInfraHub } from "../sections/infraHub";
+import { makeMaintenanceHub } from "../sections/maintenanceHub";
+import { makeSignInHub } from "../sections/signInHub";
+import { DashboardAuth } from "../../dashboard/DashboardAuth";
 import { renderAdminShell } from "../adminPanelHtml";
 import { AreaMenus } from "../../auth/oidc/areas";
 
@@ -83,4 +91,95 @@ test("the status answer carries the area menu of an admin with several areas", a
   assert.equal(res.json.areas.current, "config");
   assert.deepEqual(res.json.areas.items.map((i) => i.key), ["queue", "panel", "config"]);
   assert.equal(res.json.areas.items[0].count, 2);
+});
+
+// ---- fresh sign-in for dangerous changes ----
+
+function hubPanel(fresh: boolean) {
+  const calls: string[] = [];
+  const settings = {
+    updateAuthentik: async () => void calls.push("updateAuthentik"),
+    updateDashboardEnabled: async () => void calls.push("updateDashboardEnabled"),
+  };
+  const modules = [
+    makeInfraHub({
+      vaultReconfigure: async () => "ok",
+      vaultMigrate: async () => (calls.push("migrate"), "migrated"),
+      vaultReverse: async () => (calls.push("reverse"), "reversed"),
+      setTemporalEnabled: async () => undefined,
+    }),
+    makeMaintenanceHub({ resetBridgeData: async () => (calls.push("reset"), "reset"), runSlaNow: async () => "ran" }),
+    makeSignInHub(),
+  ];
+  const panel = new AdminPanel(settings as never, {} as never, modules, () => "guild-1");
+  panel.bindSharedAuth({ authenticate: async () => ({ actor: { id: "42", name: "Ada", isAdmin: true }, stepUpFresh: () => fresh }) });
+  return { panel, calls };
+}
+
+type Json = Record<string, unknown>;
+const act = async (panel: AdminPanel, hub: string, key: string) =>
+  (await panel.api("action", "cookie", { hub, key, confirmWord: "CONFIRM" })).json as Json;
+const save = async (panel: AdminPanel, field: string, value: unknown) =>
+  (await panel.api("save", "cookie", { hub: "signin", section: "provider", field, value })).json as Json;
+
+test("a stale sign-in is sent to confirm before a vault migration, a reverse or a bridge reset", async () => {
+  const { panel, calls } = hubPanel(false);
+  for (const [hub, key] of [["infra", "vault_migrate"], ["infra", "vault_reverse"], ["maintenance", "reset_bridge"]]) {
+    const res = await act(panel, hub, key);
+    assert.equal(res.ok, false);
+    assert.equal(res.needsStepUp, true, `${key} asks for a fresh sign-in`);
+  }
+  assert.deepEqual(calls, [], "nothing ran");
+});
+
+test("a fresh sign-in still needs the typed word, then the action runs", async () => {
+  const { panel, calls } = hubPanel(true);
+  const noWord = (await panel.api("action", "cookie", { hub: "infra", key: "vault_migrate" })).json as Json;
+  assert.equal(noWord.ok, false);
+  assert.equal(noWord.needsStepUp, undefined);
+  for (const [hub, key] of [["infra", "vault_migrate"], ["infra", "vault_reverse"], ["maintenance", "reset_bridge"]]) {
+    assert.equal((await act(panel, hub, key)).ok, true);
+  }
+  assert.deepEqual(calls, ["migrate", "reverse", "reset"]);
+});
+
+test("the sign-in settings need a fresh sign-in, the dashboard switch does not", async () => {
+  const stale = hubPanel(false);
+  for (const field of ["authentikIssuer", "authentikClientId", "authentikClientSecret", "authentikGroupSupport"]) {
+    const res = await save(stale.panel, field, "https://auth.example.test");
+    assert.equal(res.needsStepUp, true, `${field} is held back`);
+  }
+  assert.ok(!stale.calls.includes("updateAuthentik"));
+  const sw = await save(stale.panel, "dashboardEnabled", false);
+  assert.equal(sw.ok, true);
+
+  const fresh = hubPanel(true);
+  const res = await save(fresh.panel, "authentikIssuer", "https://auth.example.test");
+  assert.equal(res.ok, true);
+  assert.deepEqual(fresh.calls, ["updateAuthentik"]);
+});
+
+test("a bridge that reports nothing about freshness counts as stale", async () => {
+  const { panel } = hubPanel(true);
+  panel.bindSharedAuth({ authenticate: async () => ({ actor: { id: "42", name: "Ada", isAdmin: true } }) });
+  assert.equal((await act(panel, "infra", "vault_migrate")).needsStepUp, true);
+});
+
+test("the shell sends a held-back change through the provider and back", () => {
+  const html = renderAdminShell({ nonce: "N", apiBase: "/panel/config" });
+  assert.match(html, /needsStepUp/);
+  assert.match(html, /\/auth\/start\?app=panel&confirm=1&to=/);
+});
+
+test("the dashboard switch off closes the config panel too", async () => {
+  let reads = 0;
+  const settings = { dashboardEnabled: () => false, dashboardEpoch: () => 0, authentikGroups: () => ({}) };
+  const sessions = { get: async () => (reads++, null) };
+  const auth = new DashboardAuth(settings as never, sessions as never, {} as never, {} as never);
+  assert.equal(await auth.authenticate("cookie"), null);
+  assert.equal(reads, 0, "a switched-off dashboard reads no session");
+  const panel = new AdminPanel({} as never, {} as never, [], () => "guild-1");
+  panel.bindSharedAuth({ authenticate: (cookie) => auth.authenticate(cookie) });
+  assert.equal(((await panel.api("activation-status", "cookie", {})).json as Json).state, "expired");
+  assert.equal(((await panel.page("", "cookie", { basePath: "/panel/config" })) as { status: number }).status, 401);
 });

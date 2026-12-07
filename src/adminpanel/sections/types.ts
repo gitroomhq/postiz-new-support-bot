@@ -22,7 +22,12 @@ export interface AdminHubContext {
   guild: GuildSnapshotProvider;
   actor: AdminActor;
   audit(change: string): Promise<void>;
+  // Did the person sign in at the provider within the last few minutes?
+  stepUpFresh(): boolean;
 }
+
+// What a handler answers when a dangerous change needs a fresh sign-in first.
+export const NEEDS_STEP_UP = { ok: false as const, needsStepUp: true as const, error: "Confirm your sign-in to continue." };
 
 export interface SaveRequest {
   section: string;

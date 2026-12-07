@@ -1,6 +1,6 @@
 import { ActionResult, Badge, Section, SaveResult, StaticField } from "../renderer/contract";
 import { envPin, envPinNote, type EnvPinnedField } from "../../config/env";
-import { AdminHubContext, ActionRequest, HubModule, SaveRequest, asString } from "./types";
+import { AdminHubContext, ActionRequest, HubModule, NEEDS_STEP_UP, SaveRequest, asString } from "./types";
 
 // Infrastructure hub (config group): Vault secret storage + Temporal worker.
 // Mirrors /config → Infrastructure. Secrets/certs are write-only.
@@ -228,12 +228,14 @@ export function makeInfraHub(deps: InfraHubDeps): HubModule {
           return { ok: true, text: await deps.vaultReconfigure() };
         case "vault_migrate": {
           if (req.confirmWord !== "CONFIRM") return { ok: false, error: "Type CONFIRM to proceed." };
+          if (!ctx.stepUpFresh()) return NEEDS_STEP_UP;
           const text = await deps.vaultMigrate();
           await ctx.audit("vault migrate local→vault");
           return { ok: true, text };
         }
         case "vault_reverse": {
           if (req.confirmWord !== "CONFIRM") return { ok: false, error: "Type CONFIRM to proceed." };
+          if (!ctx.stepUpFresh()) return NEEDS_STEP_UP;
           const text = await deps.vaultReverse();
           await ctx.audit("vault reverse vault→local");
           return { ok: true, text };

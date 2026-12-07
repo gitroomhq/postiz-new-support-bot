@@ -115,7 +115,7 @@ export class DashboardAuth implements DashboardAuthProvider, SignInPort {
   // ---- per-request session auth ----
 
   async authenticate(cookie: string, meta?: { ip?: string }): Promise<DashboardAuthResult | null> {
-    if (!cookie) return null;
+    if (!cookie || !this.settings.dashboardEnabled()) return null;
     const session = await this.sessions.get(cookie, this.settings.dashboardEpoch(), meta);
     if (!session) return null;
     if (!session.refreshToken) {
@@ -127,7 +127,10 @@ export class DashboardAuth implements DashboardAuthProvider, SignInPort {
     let areas = unpackAreas(session.areas);
     const age = this.now() - session.lastVerifiedAt.getTime();
     if (age > RECHECK_EVERY_MS || !role) {
-      const check = await recheckWithProvider(this.oidc, session.refreshToken, session.subject);
+      const check = await recheckWithProvider(this.oidc, session.refreshToken, session.subject, {
+        key: session.idHash,
+        reread: async () => (await this.sessions.get(cookie, this.settings.dashboardEpoch()))?.refreshToken ?? null,
+      });
       if (check.kind === "unavailable" && role) {
         if (age > RECHECK_GRACE_MS) return null;
       } else if (check.kind !== "ok") {

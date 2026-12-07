@@ -1,5 +1,5 @@
 import { ActionResult, Section, SaveResult } from "../renderer/contract";
-import { AdminHubContext, ActionRequest, HubModule, SaveRequest } from "./types";
+import { AdminHubContext, ActionRequest, HubModule, NEEDS_STEP_UP, SaveRequest } from "./types";
 
 // Maintenance hub (intercom group): the safe operational tools + link revocation.
 // Mirrors /intercom → Maintenance for the ops replicable without the Discord
@@ -48,6 +48,7 @@ export function makeMaintenanceHub(deps: {
           return { ok: true, text: await deps.runSlaNow() };
         case "reset_bridge": {
           if (req.confirmWord !== "CONFIRM") return { ok: false, error: "Type CONFIRM to proceed." };
+          if (!ctx.stepUpFresh()) return NEEDS_STEP_UP;
           const text = await deps.resetBridgeData();
           await ctx.audit("reset local bridge data");
           return { ok: true, text };
