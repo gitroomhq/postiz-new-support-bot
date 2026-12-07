@@ -1,10 +1,10 @@
 import { ActionResult, Section, SaveResult } from "../renderer/contract";
-import { AdminHubContext, ActionRequest, HubModule, SaveRequest } from "./types";
+import { AdminHubContext, ActionRequest, HubModule, NEEDS_STEP_UP, SaveRequest } from "./types";
 
 // Maintenance hub (intercom group): the safe operational tools + link revocation.
 // Mirrors /intercom → Maintenance for the ops replicable without the Discord
 // per-ticket batch orchestration (backfill/heal/resync/wipe stay in Discord for
-// now). Destructive tools require the Discord→web reverse code ("force both").
+// now). Destructive tools take a typed CONFIRM.
 
 export function makeMaintenanceHub(deps: {
   resetBridgeData: () => Promise<string>;
@@ -26,21 +26,12 @@ export function makeMaintenanceHub(deps: {
           ],
         },
         {
-          key: "revoke",
-          title: "Revoke panel links",
-          description: "Instantly invalidates every outstanding link and session for a panel.",
-          fields: [],
-          actions: [
-            { key: "revoke_admin", label: "Revoke admin panel links", dangerous: true, summary: "Logs everyone out of the /config + /intercom web panels (including you)." },
-          ],
-        },
-        {
           key: "danger",
           title: "Destructive",
           fields: [],
           notice: { kind: "info", text: "Backfill / heal / resync / wipe remain in the Discord /intercom Maintenance hub for now." },
           actions: [
-            { key: "reset_bridge", label: "Reset local bridge data", dangerous: true, reverseConfirm: true, summary: "Wipes local bridge links + message maps (does NOT touch Intercom)." },
+            { key: "reset_bridge", label: "Reset local bridge data", dangerous: true, summary: "Wipes local bridge links + message maps (does NOT touch Intercom)." },
           ],
         },
       ];
@@ -55,13 +46,9 @@ export function makeMaintenanceHub(deps: {
         case "run_sla":
           await ctx.audit("manual sla/customer-idle/assignment sweep");
           return { ok: true, text: await deps.runSlaNow() };
-        case "revoke_admin": {
-          const n = await ctx.settings.bumpAdminPanelEpoch();
-          await ctx.audit("revoke admin panel links");
-          return { ok: true, text: `Admin panel links revoked (epoch ${n}). Re-run /config for a fresh link.` };
-        }
         case "reset_bridge": {
-          if (!ctx.reverse?.satisfied) return { ok: false, needsReverse: true, error: "Confirm with the Discord code." };
+          if (req.confirmWord !== "CONFIRM") return { ok: false, error: "Type CONFIRM to proceed." };
+          if (!ctx.stepUpFresh()) return NEEDS_STEP_UP;
           const text = await deps.resetBridgeData();
           await ctx.audit("reset local bridge data");
           return { ok: true, text };

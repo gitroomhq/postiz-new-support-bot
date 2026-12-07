@@ -204,7 +204,7 @@ function views(fx: Fixture = {}) {
   return { v, calls, recorded, removed };
 }
 
-const ACTOR = { id: SUPPORT.id, name: "Mara", sessionIdHash: "h" };
+const ACTOR = { id: SUPPORT.id, name: "Mara", areas: [], sessionIdHash: "h" };
 const WHY = { reason: "Did not use October", intercomRef: "146041426" };
 
 async function customerPage(v: SupportViews, tab = "") {

@@ -39,14 +39,11 @@ export interface DashboardCtx {
     moneyOut?: MoneyOutService;
   };
   audit(change: string): Promise<void>;
-  // For destructive (reverseConfirm) actions: whether a valid Discord→web
-  // reverse code was consumed on THIS request. Undefined on view requests.
-  reverse?: { satisfied: boolean };
   // Session security context (ceremony enforcement + the Security page).
   security: {
     sessionIdHash: string;
-    authMethod: "passkey" | "totp" | "breakglass" | "yubikey";
-    stepUpFresh(): boolean; // T2: fresh factor asserted within the window?
+    authMethod: "authentik";
+    stepUpFresh(): boolean; // T2: signed in at the provider within the window?
   };
 }
 

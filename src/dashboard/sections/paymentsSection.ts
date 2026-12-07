@@ -1090,7 +1090,7 @@ async function chargeDetail(ctx: DashboardCtx, id: string): Promise<SectionPage>
         stepUp: true,
         params: { chargeId: id },
         inputs: [{ type: "number", key: "amountMajor", label: `Amount (${charge.currency.toUpperCase()})`, min: 0 }],
-        summary: "Refund with reason=fraudulent (feeds Stripe Radar). Requires a fresh factor (passkey/TOTP).",
+        summary: "Refund with reason=fraudulent (feeds Stripe Radar). Needs a recent sign-in.",
       })
     );
   }

@@ -20,14 +20,14 @@ export type VaultState = "unconfigured" | "up" | "down" | "denied";
 // holds the mTLS client cert material (clientCertPem/clientKeyPem/caPem):
 // Vault-only by design, no local-encryption fallback: a cold cache simply
 // leaves the Temporal connection down until Vault recovers.
-export type VaultIntegration = "intercom" | "stripe" | "sentry" | "influx" | "temporal" | "yubico" | "postiz" | "resend";
+export type VaultIntegration = "intercom" | "stripe" | "sentry" | "influx" | "temporal" | "authentik" | "postiz" | "resend";
 export const VAULT_INTEGRATIONS: readonly VaultIntegration[] = [
   "intercom",
   "stripe",
   "sentry",
   "influx",
   "temporal",
-  "yubico",
+  "authentik",
   "postiz",
   "resend",
 ];

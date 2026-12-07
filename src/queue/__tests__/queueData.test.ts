@@ -59,9 +59,9 @@ function paged(list: unknown[], after: string | null | undefined) {
 
 function fakeSource(conversations: Array<Record<string, unknown>> = [], tickets: Array<Record<string, unknown>> = []): FakeSource {
   const admins: IntercomAdmin[] = [
-    { id: "11", name: "Ada", hasInboxSeat: true },
+    { id: "11", name: "Ada", email: "Ada@Example.test", hasInboxSeat: true },
     { id: "12", name: "Grace", hasInboxSeat: true, awayModeEnabled: true },
-    { id: "13", name: "Lite Seat", hasInboxSeat: false },
+    { id: "13", name: "Lite Seat", email: "lite@example.test", hasInboxSeat: false },
     { id: "800", name: "Operator", hasInboxSeat: true },
   ];
   const src: FakeSource = {
@@ -213,7 +213,7 @@ test("browser views return at once during a slow first scan, then show its resul
   const s = settings();
   const data = new QueueData(src, s, () => NOW);
   const views = new QueueViews(data, { intercomConfigured: () => true, queueExclusions: () => s.state.exclusions }, () => NOW);
-  const actor = { adminId: "11", name: "Ada", sessionIdHash: "hash" };
+  const actor = { adminId: "11", name: "Ada", areas: ["queue" as const], sessionIdHash: "hash" };
   const req = { page: "global", params: {}, filters: {}, cursor: null };
   const loading = await views.build(actor, req, { waitForSnapshot: false });
   assert.equal(loading?.actorLabel, "Ada");
@@ -446,7 +446,7 @@ test("after a restart the saved list shows at once, marked as catching up, until
   assert.deepEqual(ids(restored), ["9"]);
   assert.equal(restored?.restored, true);
   const views = new QueueViews(data, { intercomConfigured: () => true, queueExclusions: () => s.state.exclusions }, () => NOW);
-  const page = await views.build({ adminId: "11", name: "Ada", sessionIdHash: "h" }, { page: "global", params: {}, filters: {}, cursor: null }, { waitForSnapshot: false });
+  const page = await views.build({ adminId: "11", name: "Ada", areas: ["queue" as const], sessionIdHash: "h" }, { page: "global", params: {}, filters: {}, cursor: null }, { waitForSnapshot: false });
   assert.ok(page?.blocks.some((b) => b.type === "notice" && /after a restart/.test(b.text)));
   await data.saveNow();
   assert.equal(cache.writes.length, 0, "nothing new to save while the restored list shows");
@@ -509,12 +509,13 @@ test("restoreSaved keeps well-formed entries and drops the rest", () => {
   assert.equal(restoreSaved("garbage", NOW), null);
 });
 
-test("the directory marks bots and unseated teammates, and seatedTeammate refuses them", async () => {
+test("the directory finds a seated teammate by email, ignoring case, and refuses bots, lite seats and strangers", async () => {
   const data = new QueueData(fakeSource(), settings(), () => NOW);
-  assert.equal((await data.seatedTeammate("11"))?.name, "Ada");
-  assert.equal(await data.seatedTeammate("13"), null, "no inbox seat");
-  assert.equal(await data.seatedTeammate("800"), null, "Operator");
-  assert.equal(await data.seatedTeammate("999"), null, "not in the workspace");
+  assert.equal((await data.seatedTeammateByEmail("ada@example.test"))?.id, "11");
+  assert.equal((await data.seatedTeammateByEmail("  ADA@example.TEST "))?.name, "Ada");
+  assert.equal(await data.seatedTeammateByEmail("lite@example.test"), null, "no inbox seat");
+  assert.equal(await data.seatedTeammateByEmail("nobody@example.test"), null, "not in the workspace");
+  assert.equal(await data.seatedTeammateByEmail(""), null);
   assert.equal(await data.workspaceIdCode(), "abcd1234");
   assert.equal(data.inboxUrl("55", "abcd1234"), "https://app.intercom.com/a/inbox/abcd1234/inbox/conversation/55");
   assert.equal(data.inboxUrl("55", "../evil"), "https://app.intercom.com/a/inbox/_/inbox/conversation/55");
@@ -540,7 +541,7 @@ test("randomizer: reservations keep two teammates off the same ticket; release s
 
 // ---- pages ----
 
-const actor = { adminId: "11", name: "Ada", sessionIdHash: "h" };
+const actor = { adminId: "11", name: "Ada", areas: ["queue" as const], sessionIdHash: "h" };
 
 function views(src: FakeSource, s = settings()) {
   const data = new QueueData(src, s, () => NOW, () => 0);
@@ -850,7 +851,7 @@ test("an SLA breach badge names the clock the enforcer found breached", async ()
     breached: (id: string) => (id === "1" ? (["next_reply"] as const).slice() : id === "2" ? (["resolution"] as const).slice() : null),
   };
   const views = new QueueViews(data, { intercomConfigured: () => true, queueExclusions: () => s.state.exclusions }, () => NOW, board);
-  const page = await views.build({ adminId: "11", name: "Ada", sessionIdHash: "h" }, { page: "global", params: {}, filters: {}, cursor: null }, { waitForSnapshot: false });
+  const page = await views.build({ adminId: "11", name: "Ada", areas: ["queue" as const], sessionIdHash: "h" }, { page: "global", params: {}, filters: {}, cursor: null }, { waitForSnapshot: false });
   const table = page!.blocks.find((b) => b.type === "table") as QueueTableBlock;
   const slaBadge = (id: string) => {
     const row = table.rows.find((r) => r.id === id)!;

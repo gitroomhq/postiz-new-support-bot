@@ -28,7 +28,6 @@ export async function disputeAction(
   text?: string;
   error?: string;
   fieldErrors?: Record<string, string>;
-  needsReverse?: boolean;
   needsStepUp?: boolean;
 }> {
   const confirmed = confirmWord === "CONFIRM";
@@ -344,7 +343,7 @@ export async function disputeAction(
     // T1 + T3 — accept the dispute (closes as LOST, irreversible).
     case "section:disputes.accept": {
       if (!confirmed) return { ok: false, error: "Type CONFIRM to run this action." };
-      if (!ctx.reverse?.satisfied) return { ok: false, needsReverse: true };
+      if (!ctx.security.stepUpFresh()) return { ok: false, needsStepUp: true };
       const live = await ctx.stripe.getDispute(disputeId);
       if (deps.evidence.terminal(live.status)) {
         return { ok: false, error: `Dispute is already ${live.status}.` };

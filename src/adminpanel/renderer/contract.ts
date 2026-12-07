@@ -144,7 +144,6 @@ export interface ActionButton {
   label: string;
   style?: "primary" | "secondary" | "danger";
   dangerous?: boolean; // requires a typed CONFIRM in the web modal
-  reverseConfirm?: boolean; // ALSO requires the Discord→web reverse code ("force both")
   inputs?: FieldDescriptor[]; // collected in the web modal before dispatch (no 5-input cap)
   params?: Record<string, unknown>;
   summary?: string;
@@ -182,6 +181,9 @@ export type AdminSessionUiState = "locked" | "active" | "expired";
 export interface SaveResult {
   ok: boolean;
   error?: string;
+  // The change needs a sign-in at the provider from the last few minutes; the
+  // page sends the person there and back.
+  needsStepUp?: boolean;
   fieldErrors?: Record<string, string>;
   view?: HubView; // fresh view so side effects re-render
 }
@@ -189,7 +191,7 @@ export interface ActionResult {
   ok: boolean;
   text?: string;
   error?: string;
+  needsStepUp?: boolean;
   fieldErrors?: Record<string, string>;
-  needsReverse?: boolean; // destructive reverseConfirm gate not yet satisfied
   view?: HubView;
 }

@@ -1,6 +1,6 @@
 import { ActionResult, Badge, Section, SaveResult, StaticField } from "../renderer/contract";
 import { envPin, envPinNote, type EnvPinnedField } from "../../config/env";
-import { AdminHubContext, ActionRequest, HubModule, SaveRequest, asString } from "./types";
+import { AdminHubContext, ActionRequest, HubModule, NEEDS_STEP_UP, SaveRequest, asString } from "./types";
 
 // Infrastructure hub (config group): Vault secret storage + Temporal worker.
 // Mirrors /config → Infrastructure. Secrets/certs are write-only.
@@ -97,8 +97,8 @@ export function makeInfraHub(deps: InfraHubDeps): HubModule {
         ],
         actions: [
           { key: "vault_reload", label: "Reload Vault client", style: "secondary" },
-          { key: "vault_migrate", label: "Migrate secrets local → Vault", dangerous: true, reverseConfirm: true, summary: "Copies every stored secret into Vault and flips columns to the vault sentinel." },
-          { key: "vault_reverse", label: "Reverse (Vault → local)", dangerous: true, reverseConfirm: true, summary: "Pulls secrets back out of Vault into local-encrypted columns." },
+          { key: "vault_migrate", label: "Migrate secrets local → Vault", dangerous: true, summary: "Copies every stored secret into Vault and flips columns to the vault sentinel." },
+          { key: "vault_reverse", label: "Reverse (Vault → local)", dangerous: true, summary: "Pulls secrets back out of Vault into local-encrypted columns." },
         ],
       };
       const temporal: Section = {
@@ -227,13 +227,15 @@ export function makeInfraHub(deps: InfraHubDeps): HubModule {
         case "vault_reload":
           return { ok: true, text: await deps.vaultReconfigure() };
         case "vault_migrate": {
-          if (!ctx.reverse?.satisfied) return { ok: false, needsReverse: true, error: "Confirm with the Discord code." };
+          if (req.confirmWord !== "CONFIRM") return { ok: false, error: "Type CONFIRM to proceed." };
+          if (!ctx.stepUpFresh()) return NEEDS_STEP_UP;
           const text = await deps.vaultMigrate();
           await ctx.audit("vault migrate local→vault");
           return { ok: true, text };
         }
         case "vault_reverse": {
-          if (!ctx.reverse?.satisfied) return { ok: false, needsReverse: true, error: "Confirm with the Discord code." };
+          if (req.confirmWord !== "CONFIRM") return { ok: false, error: "Type CONFIRM to proceed." };
+          if (!ctx.stepUpFresh()) return NEEDS_STEP_UP;
           const text = await deps.vaultReverse();
           await ctx.audit("vault reverse vault→local");
           return { ok: true, text };

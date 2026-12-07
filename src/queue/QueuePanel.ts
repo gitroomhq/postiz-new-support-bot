@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type { MountedPanelRoute, PanelRequestMeta } from "../server/panelMount";
 import { log } from "../util/logger";
-import type { QueueAuth, QueueRedirect } from "./QueueAuth";
+import type { AreaMenus } from "../auth/oidc/areas";
+import type { QueueAuth } from "./QueueAuth";
 import type { QueueViews } from "./queueViews";
 import type { QueueViewRequest } from "./contract";
 import { renderQueueShell } from "./html/queueShell";
@@ -19,22 +20,18 @@ const VERSION_RE = /^[0-9a-f]{8}\.\d{1,12}$/;
 
 // The Intercom Queue's web surface: GET /queue (shell) + POST /queue/api/:ep
 // on the shared panelMount transport (per-IP throttle, CSP nonce, CSRF
-// belts), plus the two OAuth routes CallbackServer mounts beside it.
-export interface QueueRoute extends MountedPanelRoute {
-  oauthStart(): QueueRedirect;
-  oauthCallback(query: { code?: unknown; state?: unknown; error?: unknown }, oauthCookie: string, meta: { ip?: string; ua?: string }): Promise<QueueRedirect>;
-}
-
+// belts). Signing in is the shared /auth/start route.
 export type QueuePanelSettings = QueueReadinessSettings;
 
-export class QueuePanel implements QueueRoute {
+export class QueuePanel implements MountedPanelRoute {
   private rate = new Map<string, number[]>();
 
   constructor(
     private settings: QueuePanelSettings,
     private auth: QueueAuth,
     private views: QueueViews,
-    private watchMs = WATCH_MS
+    private watchMs = WATCH_MS,
+    private areaMenus?: AreaMenus
   ) {}
 
   // The shell is the same for everyone; the client asks `status` whether to
@@ -57,7 +54,7 @@ export class QueuePanel implements QueueRoute {
     try {
       switch (endpoint) {
         case "status":
-          return { status: 200, json: { state: "active", name: actor.name } };
+          return { status: 200, json: { state: "active", name: actor.name, areas: (await this.areaMenus?.forSession(actor.areas, "queue")) ?? null } };
         case "view": {
           const req = viewRequest(request);
           if (!req) return { status: 400, json: { error: "bad request" } };
@@ -88,14 +85,6 @@ export class QueuePanel implements QueueRoute {
       });
       return { status: 200, json: { ok: false, error: "Internal error. Check the bot logs." } };
     }
-  }
-
-  oauthStart(): QueueRedirect {
-    return this.auth.start();
-  }
-
-  oauthCallback(query: { code?: unknown; state?: unknown; error?: unknown }, oauthCookie: string, meta: { ip?: string; ua?: string }): Promise<QueueRedirect> {
-    return this.auth.callback(query, oauthCookie, meta);
   }
 
   private allow(key: string): boolean {

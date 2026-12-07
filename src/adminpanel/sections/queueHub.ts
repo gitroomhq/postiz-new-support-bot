@@ -1,11 +1,10 @@
 import { ActionResult, Opt, SaveResult, Section } from "../renderer/contract";
 import { AdminHubContext, ActionRequest, HubModule, SaveRequest, asString } from "./types";
 import type { QueueExclusions } from "../../config/SettingsStore";
-import { queueReadiness, QUEUE_CLIENT_ID_RE, QUEUE_CLIENT_SECRET_RE, type QueueExclusionKind } from "../../queue/queueConfig";
+import { queueReadiness, type QueueExclusionKind } from "../../queue/queueConfig";
 
 // Queue hub (intercom group): the Intercom Queue web page (/queue). Mirrors
-// /intercom → Queue: kill switch, the OAuth app it signs in with (the client
-// secret is write-only), what counts as a reply, exclusions, and signing
+// /intercom → Queue: kill switch, what counts as a reply, exclusions, and signing
 // everyone out.
 
 type Named = { id: string; name: string };
@@ -57,35 +56,11 @@ export function makeQueueHub(deps: {
           key: "queue",
           title: "Intercom Queue",
           description:
-            "A web page of the tickets that wait on a reply from the team, per inbox, per teammate and for the whole workspace, each with All, Longest waiting and a Randomizer. Teammates sign in with their Intercom account (any teammate with an inbox seat); the page reads Intercom with the bridge's own token. Create the OAuth app in Intercom: Developer Hub → New app → Authentication: tick Use OAuth and add the redirect URL below; Permissions: Read admins only.",
+            "A web page of the tickets that wait on a reply from the team, per inbox, per teammate and for the whole workspace, each with All, Longest waiting and a Randomizer. People in the Intercom Queue group sign in with their Postiz account (Sign-in hub); the page reads Intercom with the bridge's own token. \"Mine\" and the randomizer follow the Intercom teammate with the same verified email.",
           ...(ready.ok ? {} : { notice: { kind: "warn" as const, text: `Sign-in not ready: ${ready.missing.join("; ")}` } }),
           fields: [
             { type: "toggle", key: "queueEnabled", label: "Enabled", value: s.queueEnabled(), help: "Off: every /queue route answers 404." },
             { type: "static", key: "queuePage", label: "Page", value: ready.pageUrl ?? "Needs an https public URL" },
-            {
-              type: "static",
-              key: "queueCallback",
-              label: "OAuth redirect URL",
-              value: ready.callbackUrl ?? "Needs an https public URL",
-              help: "Register exactly this URL in the OAuth app's Authentication page.",
-            },
-            {
-              type: "text",
-              key: "queueOauthClientId",
-              label: "OAuth client ID",
-              value: s.queueOauthClientId() ?? "",
-              maxLength: 100,
-              help: "Developer Hub → your queue app → Basic information. Blank clears it.",
-            },
-            {
-              type: "text",
-              key: "queueOauthClientSecret",
-              label: "OAuth client secret",
-              value: "",
-              secret: true,
-              secretState: s.secretState("queueOauthClientSecret"),
-              help: "Write-only. Blank = keep; type 'none' to clear.",
-            },
             { type: "static", key: "queueLive", label: "Signed in now", value: live == null ? "unknown" : String(live) },
           ],
           actions: [
@@ -94,7 +69,7 @@ export function makeQueueHub(deps: {
               label: "Sign everyone out",
               style: "danger",
               dangerous: true,
-              summary: "Every open queue session ends at once; teammates sign in with Intercom again.",
+              summary: "Every open queue session ends at once; people sign in again.",
             },
           ],
         },
@@ -150,25 +125,6 @@ export function makeQueueHub(deps: {
           await s.updateQueue({ queueNotesCountAsReply: v === true });
           await ctx.audit(`intercom queue: internal notes count → ${v === true}`);
           return { ok: true };
-        case "queueOauthClientId": {
-          const val = asString(v).trim();
-          if (val && !QUEUE_CLIENT_ID_RE.test(val)) {
-            return { ok: false, fieldErrors: { queueOauthClientId: "That does not look like an Intercom client ID (letters, digits and dashes)." } };
-          }
-          await s.updateQueue({ queueOauthClientId: val || null });
-          await ctx.audit(val ? "set intercom queue oauth client id" : "cleared intercom queue oauth client id");
-          return { ok: true };
-        }
-        case "queueOauthClientSecret": {
-          const val = asString(v).trim();
-          if (!val) return { ok: true }; // blank = keep
-          if (val !== "none" && !QUEUE_CLIENT_SECRET_RE.test(val)) {
-            return { ok: false, fieldErrors: { queueOauthClientSecret: "That does not look like an Intercom client secret." } };
-          }
-          await s.updateQueue({ queueOauthClientSecret: val === "none" ? null : val });
-          await ctx.audit(val === "none" ? "cleared intercom queue oauth client secret" : "updated intercom queue oauth client secret");
-          return { ok: true };
-        }
         default: {
           const kind = req.field ? EXCLUSION_FIELDS[req.field] : undefined;
           if (!kind) return { ok: false, error: "Unknown field." };

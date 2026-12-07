@@ -72,7 +72,6 @@ import { IntercomAdmin } from "./IntercomAdmin";
 import { AdminPanel } from "../adminpanel/AdminPanel";
 import { AdminPanelDiscord } from "../adminpanel/AdminPanelDiscord";
 import { Dashboard } from "../dashboard/Dashboard";
-import { DashboardDiscord } from "../dashboard/DashboardDiscord";
 import { RADAR_LISTS, type BlockService } from "./billing/BlockService";
 import { backfillDisputeHistory } from "./billing/DisputeMonitor";
 import type { DisputeStore } from "./billing/DisputeStore";
@@ -127,7 +126,7 @@ import { describeSaResult } from "../temporal/searchAttributes";
 import { SINGLETONS } from "../temporal/types";
 import { buildIdIsDegenerate } from "../temporal/buildId";
 import { validateCertPair } from "../temporal/certs";
-import type { QueueRoute } from "../queue/QueuePanel";
+import { CALLBACK_PATH, httpsBase, type WebSignIn } from "../auth/oidc/WebSignIn";
 import type { MountedPanelRoute } from "../server/panelMount";
 import { SUPPORT_COMMAND, type SupportDiscord } from "../support/SupportDiscord";
 import { VaultMigrator, COLUMN_LABELS, type MigrateItemResult, type MigrateReport } from "../vault/VaultMigrator";
@@ -187,8 +186,8 @@ export class DiscordBot {
   private adminPanel?: AdminPanel;
   private adminPanelDiscord?: AdminPanelDiscord;
   private dashboard?: Dashboard;
-  private dashboardDiscord?: DashboardDiscord;
-  private queuePanel?: QueueRoute;
+  private queuePanel?: MountedPanelRoute;
+  private webSignIn?: WebSignIn;
   private supportPanel?: MountedPanelRoute;
   private supportDiscord?: SupportDiscord;
   // SLA manager, bound late from index.ts; hooks fire-and-forget on ticket
@@ -411,40 +410,31 @@ export class DiscordBot {
 
   // Late-bound from index.ts: the Stripe dashboard (web). Used by start()
   // (CallbackServer route) and the dashpanel_* interaction routing.
-  bindDashboard(deps: { panel: Dashboard; discord: DashboardDiscord }): void {
+  bindDashboard(deps: { panel: Dashboard }): void {
     this.dashboard = deps.panel;
-    this.dashboardDiscord = deps.discord;
   }
 
   // Late-bound from index.ts: the Intercom Queue (/queue). Used by start()
   // (CallbackServer route) only; its settings live in /intercom → Queue.
-  bindQueue(route: QueueRoute): void {
+  bindQueue(route: MountedPanelRoute): void {
     this.queuePanel = route;
   }
 
+  // The one server the bot serves (the admin panel's role and channel pickers).
+  primaryGuildId(): string {
+    return this.client.guilds.cache.first()?.id ?? "";
+  }
+
+  // Late-bound from index.ts: the sign-in every web page shares (/auth/*).
+  bindSignIn(signIn: WebSignIn): void {
+    this.webSignIn = signIn;
+  }
+
   // Late-bound from index.ts: the support dashboard (/support). start() mounts
-  // the panel; /support in Discord hands out its sign-in codes.
+  // the panel; /support in Discord links to it.
   bindSupport(deps: { panel: MountedPanelRoute; discord: SupportDiscord }): void {
     this.supportPanel = deps.panel;
     this.supportDiscord = deps.discord;
-  }
-
-  // The support dashboard's staff check, outside any interaction: the member's
-  // display name when they are staff (Administrator or a support tier role),
-  // null when they are not or left the server. Throws when Discord cannot be
-  // asked, so a session survives a short outage instead of ending.
-  async staffMemberById(discordUserId: string): Promise<{ name: string } | null> {
-    const guild = this.client.guilds.cache.first();
-    if (!guild) throw new Error("not in a server yet");
-    let member: GuildMember;
-    try {
-      member = await guild.members.fetch(discordUserId);
-    } catch (e) {
-      const code = (e as { code?: number }).code;
-      if (code === 10007 || code === 10013) return null; // Unknown Member / Unknown User
-      throw e;
-    }
-    return this.isStaffMember(member) ? { name: member.displayName } : null;
   }
 
   private setupEventHandlers(): void {
@@ -1626,18 +1616,11 @@ export class DiscordBot {
       return;
     }
 
-    // adminpanel_ is the web admin panel's Discord surface (link minter +
-    // passcode handshake). Runs before config_ so the entry button routes here.
-    if (interaction.customId.startsWith("adminpanel_")) {
+    // adminpanel_ and dashpanel_ are the web panels' entry buttons (a link to
+    // the page). They run before config_ and billadmin_ so the entry buttons
+    // route here.
+    if (interaction.customId.startsWith("adminpanel_") || interaction.customId.startsWith("dashpanel_")) {
       await this.adminPanelDiscord?.handleButton(interaction);
-      return;
-    }
-
-    // dashpanel_ is the Stripe dashboard's Discord surface (link minter +
-    // passcode handshake). Runs before billadmin_: the entry button lives on
-    // the /billing root panel.
-    if (interaction.customId.startsWith("dashpanel_")) {
-      await this.dashboardDiscord?.handleButton(interaction);
       return;
     }
 
@@ -2027,16 +2010,6 @@ export class DiscordBot {
   }
 
   private async handleModal(interaction: ModalSubmitInteraction): Promise<void> {
-    if (interaction.customId === "adminpanel_activate_modal") {
-      await this.adminPanelDiscord?.handleModal(interaction);
-      return;
-    }
-
-    if (interaction.customId === "dashpanel_activate_modal") {
-      await this.dashboardDiscord?.handleModal(interaction);
-      return;
-    }
-
     if (interaction.customId.startsWith(EMAIL_PREFIX)) {
       await this.emailCommand.handleModal(interaction);
       return;
@@ -2493,6 +2466,7 @@ export class DiscordBot {
       new ButtonBuilder().setCustomId("config_integrations").setLabel("Integrations").setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId("config_aianalytics").setLabel("AI & Analytics").setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId("config_infra").setLabel("Infrastructure").setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId("config_signin").setLabel("Sign-in").setStyle(ButtonStyle.Primary),
     ];
     const utility = [
       new ButtonBuilder().setCustomId("config_reverify").setLabel("Re-Verify").setStyle(ButtonStyle.Secondary),
@@ -2731,6 +2705,36 @@ export class DiscordBot {
     const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setCustomId("config_vault").setLabel("Vault").setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId("config_temporal").setLabel("Temporal").setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId("config_back_main").setLabel("Back").setStyle(ButtonStyle.Secondary)
+    );
+    return { embeds: [embed], components: [buttons] };
+  }
+
+  private buildSignInPanel() {
+    const s = this.settingsStore;
+    const base = httpsBase(s.resolvedPublicBaseUrl());
+    const groups = s.authentikGroups();
+    const embed = new EmbedBuilder()
+      .setTitle("Web sign-in")
+      .setColor(s.authentikConfigured() && base ? 0x57f287 : 0xfee75c)
+      .setDescription(
+        [
+          `**Provider:** ${s.authentikConfigured() ? "set up" : "not set up"}`,
+          `**Issuer:** ${s.authentikIssuer() ?? "not set"}`,
+          `**Client ID:** ${s.authentikClientId() ?? "not set"}`,
+          `**Client secret:** ${s.authentikClientSecret() ? "set" : "not set"}`,
+          `**Redirect URI:** ${base ? `\`${base}${CALLBACK_PATH}\`` : "needs an https public URL"}`,
+          "",
+          `**Groups**`,
+          `Support dashboard: \`${groups.support}\``,
+          `Intercom Queue: \`${groups.queue}\``,
+          `Admin: \`${groups.admin}\``,
+          `Billing operator: \`${groups.operator}\``,
+        ].join("\n")
+      );
+    const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId("config_signin_provider").setLabel("Provider").setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId("config_signin_groups").setLabel("Groups").setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId("config_back_main").setLabel("Back").setStyle(ButtonStyle.Secondary)
     );
     return { embeds: [embed], components: [buttons] };
@@ -4893,6 +4897,57 @@ export class DiscordBot {
       await interaction.update(this.buildInfrastructureHubPanel());
       return;
     }
+    if (id === "config_signin") {
+      await interaction.update(this.buildSignInPanel());
+      return;
+    }
+    if (id === "config_signin_provider") {
+      const s = this.settingsStore;
+      const modal = new ModalBuilder().setCustomId("config_signin_provider_modal").setTitle("Sign-in provider");
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId("issuer")
+            .setLabel("Issuer URL (blank = keep, none = clear)")
+            .setStyle(TextInputStyle.Short)
+            .setValue(s.authentikIssuer() ?? "")
+            .setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId("client_id")
+            .setLabel("Client ID (blank = keep, none = clear)")
+            .setStyle(TextInputStyle.Short)
+            .setValue(s.authentikClientId() ?? "")
+            .setRequired(false)
+        ),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder()
+            .setCustomId("client_secret")
+            .setLabel("Client secret (blank = keep, none = clear)")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(false)
+        )
+      );
+      await interaction.showModal(modal);
+      return;
+    }
+    if (id === "config_signin_groups") {
+      const g = this.settingsStore.authentikGroups();
+      const modal = new ModalBuilder().setCustomId("config_signin_groups_modal").setTitle("Sign-in groups");
+      const field = (customId: string, label: string, value: string) =>
+        new ActionRowBuilder<TextInputBuilder>().addComponents(
+          new TextInputBuilder().setCustomId(customId).setLabel(label).setStyle(TextInputStyle.Short).setValue(value).setMaxLength(100).setRequired(true)
+        );
+      modal.addComponents(
+        field("support", "Support dashboard group", g.support),
+        field("queue", "Intercom Queue group", g.queue),
+        field("admin", "Admin group", g.admin),
+        field("operator", "Billing operator group", g.operator)
+      );
+      await interaction.showModal(modal);
+      return;
+    }
 
     if (id === "config_ai") {
       await interaction.update(this.buildAiPanel());
@@ -6408,6 +6463,68 @@ export class DiscordBot {
       return;
     }
 
+    if (interaction.customId === "config_signin_provider_modal") {
+      const issuer = interaction.fields.getTextInputValue("issuer").trim();
+      const clientId = interaction.fields.getTextInputValue("client_id").trim();
+      const secret = interaction.fields.getTextInputValue("client_secret").trim();
+      const clears = (v: string) => /^(off|none|disable|-)$/i.test(v);
+      const problems: string[] = [];
+      const update: { authentikIssuer?: string | null; authentikClientId?: string | null; authentikClientSecret?: string | null } = {};
+      if (issuer) {
+        if (clears(issuer)) update.authentikIssuer = null;
+        else {
+          let ok = false;
+          try {
+            ok = new URL(issuer).protocol === "https:";
+          } catch {
+            ok = false;
+          }
+          if (ok) update.authentikIssuer = issuer;
+          else problems.push("The issuer must be an https:// URL.");
+        }
+      }
+      if (clientId) {
+        if (clears(clientId)) update.authentikClientId = null;
+        else if (/^[A-Za-z0-9._~-]{8,200}$/.test(clientId)) update.authentikClientId = clientId;
+        else problems.push("The client ID may hold letters, digits and . _ ~ - only.");
+      }
+      if (secret) {
+        if (clears(secret)) update.authentikClientSecret = null;
+        else if (/^[^\s]{8,500}$/.test(secret)) update.authentikClientSecret = secret;
+        else problems.push("The client secret must be 8 to 500 characters without spaces.");
+      }
+      if (problems.length) {
+        await interaction.reply({ embeds: [makeEmbed(problems.join("\n"), COLORS.danger)], flags: 64 });
+        return;
+      }
+      await this.settingsStore.updateAuthentik(update);
+      // Deliberately no values in the audit line.
+      this.auditConfig(
+        interaction,
+        `Web sign-in provider updated (issuer ${issuer ? "changed" : "unchanged"}, client ID ${clientId ? "changed" : "unchanged"}, secret ${secret ? (clears(secret) ? "cleared" : "set") : "unchanged"})`
+      );
+      await interaction.reply({ embeds: [makeEmbed("Sign-in provider saved.", COLORS.success)], flags: 64 });
+      return;
+    }
+
+    if (interaction.customId === "config_signin_groups_modal") {
+      const read = (id: string) => interaction.fields.getTextInputValue(id).trim();
+      const next = { support: read("support"), queue: read("queue"), admin: read("admin"), operator: read("operator") };
+      if (Object.values(next).some((v) => !v || v.length > 100)) {
+        await interaction.reply({ embeds: [makeEmbed("Every group needs a name of up to 100 characters.", COLORS.danger)], flags: 64 });
+        return;
+      }
+      await this.settingsStore.updateAuthentik({
+        authentikGroupSupport: next.support,
+        authentikGroupQueue: next.queue,
+        authentikGroupAdmin: next.admin,
+        authentikGroupOperator: next.operator,
+      });
+      this.auditConfig(interaction, "Web sign-in groups updated");
+      await interaction.reply({ embeds: [makeEmbed("Sign-in groups saved. Sessions pick them up within 5 minutes.", COLORS.success)], flags: 64 });
+      return;
+    }
+
     if (interaction.customId === "config_repo_modal") {
       const repo = interaction.fields.getTextInputValue("repo").trim();
       await this.settingsStore.updateGeneral({ githubRepo: repo || null });
@@ -7729,7 +7846,7 @@ export class DiscordBot {
       this.adminPanel,
       this.dashboard
         ? {
-            page: (token, cookie, meta) => this.dashboard!.page(token, cookie, meta),
+            page: () => this.dashboard!.page(),
             api: (endpoint, sessionId, body, meta) => this.dashboard!.api(endpoint, sessionId, body, meta),
           }
         : undefined,
@@ -7754,7 +7871,8 @@ export class DiscordBot {
         ? { handle: (raw, headers) => this.deliveryLog!.handleWebhook(raw, headers) }
         : undefined,
       this.queuePanel,
-      this.supportPanel
+      this.supportPanel,
+      this.webSignIn
     );
     callbackServer.start();
   }

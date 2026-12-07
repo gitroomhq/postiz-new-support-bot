@@ -1,4 +1,5 @@
 import { panelThemeCss } from "../util/panelTheme";
+import { areaSwitchCss, areaSwitchJs } from "../dashboard/html/clientAreas";
 
 // Self-contained HTML for the admin web panel (/config + /intercom). Ships as a
 // template string (no build pipeline): inline CSS + vanilla JS, zero external
@@ -34,6 +35,7 @@ export function renderAdminShell(ctx: AdminShellCtx): string {
 <title>Admin panel</title>
 <style nonce="${ctx.nonce}">
 ${panelThemeCss()}
+${areaSwitchCss()}
   #app { display:grid; grid-template-columns:236px 1fr; min-height:100vh; }
   .side { background:var(--surface); border-right:1px solid var(--border); display:flex; flex-direction:column;
     padding:16px 12px; position:sticky; top:0; height:100vh; }
@@ -66,24 +68,15 @@ ${panelThemeCss()}
 </style>
 </head>
 <body>
-<div id="lock" class="overlay" hidden>
-  <div class="card">
-    <div class="spinner"></div>
-    <h2>Confirm in Discord to unlock</h2>
-    <p class="muted">In Discord, press <strong>Activate session</strong> and enter this code:</p>
-    <div id="lockcode" class="code">••••-••••</div>
-    <p class="muted" id="lockstatus">Waiting for confirmation…</p>
-  </div>
-</div>
 <div id="expired" class="overlay" hidden>
   <div class="card">
     <h2>Session ended</h2>
-    <p class="muted">This panel session expired or was revoked. Re-run <strong>/config</strong> or <strong>/intercom</strong> in Discord for a fresh link.</p>
+    <p class="muted">Your sign-in ended. Open <a href="/panel">/panel</a> to sign in again.</p>
   </div>
 </div>
 <div id="app" hidden>
   <aside class="side">
-    <div class="brand"><span class="dot">⚙</span> Admin panel</div>
+    <div class="brand"><span class="dot">⚙</span> Settings</div>
     <nav id="tabs"></nav>
     <div class="side-foot"><span class="chip" id="grp"></span></div>
   </aside>
@@ -101,11 +94,6 @@ ${panelThemeCss()}
   <h2 id="modalTitle"></h2>
   <div class="summary" id="modalSummary"></div>
   <div id="modalInputs"></div>
-  <div id="modalReverse" hidden>
-    <label>Reverse code from Discord</label>
-    <p class="muted">Press <strong>Show destructive-action code</strong> in Discord and enter the code:</p>
-    <input type="text" id="reverseCode" autocomplete="off">
-  </div>
   <div id="modalConfirm" hidden>
     <label>This action is destructive: type CONFIRM to proceed</label>
     <input type="text" id="confirmWord" autocomplete="off">
@@ -119,8 +107,7 @@ ${panelThemeCss()}
 <script nonce="${ctx.nonce}">
 "use strict";
 (function () {
-  var lock = document.getElementById("lock");
-  var lockcode = document.getElementById("lockcode");
+${areaSwitchJs}
   var expired = document.getElementById("expired");
   var app = document.getElementById("app");
   var whoEl = document.getElementById("who");
@@ -144,10 +131,14 @@ ${panelThemeCss()}
     });
   }
 
-  function showExpired() { app.hidden = true; lock.hidden = true; expired.hidden = false; }
+  function showExpired() { app.hidden = true; expired.hidden = false; }
 
   function handle(res) {
     if (res.status === 401 || (res.j && res.j.state === "expired")) { showExpired(); return null; }
+    if (res.j && res.j.needsStepUp) {
+      location.href = "/auth/start?app=panel&confirm=1&to=" + encodeURIComponent(location.pathname + location.search + location.hash);
+      return null;
+    }
     return res.j;
   }
 
@@ -157,14 +148,9 @@ ${panelThemeCss()}
     api("activation-status", {}).then(function (res) {
       var j = handle(res);
       if (!j) return;
-      if (j.state === "locked") {
-        lock.hidden = false; app.hidden = true;
-        if (j.activationCode) lockcode.textContent = j.activationCode;
-        pollTimer = setTimeout(poll, 3000);
-        return;
-      }
       if (j.state === "active") {
-        lock.hidden = true; app.hidden = false;
+        app.hidden = false;
+        mountAreaSwitch(j.areas);
         whoEl.textContent = "Acting as " + (j.adminName || "");
         grpEl.textContent = j.group || "";
         state.group = j.group;
@@ -386,7 +372,7 @@ ${panelThemeCss()}
     var b = document.createElement("button");
     b.className = "btn" + (a.style === "primary" ? " primary" : "") + (a.dangerous || a.style === "danger" ? " danger" : "");
     b.textContent = a.label;
-    var simple = !(a.inputs && a.inputs.length) && !a.dangerous && !a.reverseConfirm;
+    var simple = !(a.inputs && a.inputs.length) && !a.dangerous;
     b.addEventListener("click", function () {
       if (simple) dispatchAction({ hub: hub, key: a.key, params: a.params || {} }, null);
       else openModal(hub, a);
@@ -399,7 +385,6 @@ ${panelThemeCss()}
     api("action", body).then(function (res) {
       var j = handle(res); if (!j) return;
       if (j.ok) { if (modal.open) modal.close(); flashOk(j.text || "Done."); if (j.view) { state.view = j.view; renderView(j.view); } else loadHub(state.hub); }
-      else if (j.needsReverse) { if (onErr) onErr("reverse"); else flashErr("This action needs the Discord reverse code. Reopen it."); }
       else { if (onErr) onErr(j.error || "Action failed."); else flashErr(j.error || "Action failed."); }
     });
   }
@@ -432,8 +417,6 @@ ${panelThemeCss()}
       if (inp.placeholder) ctrl.placeholder = inp.placeholder;
       inputsEl.appendChild(ctrl);
     });
-    document.getElementById("modalReverse").hidden = !a.reverseConfirm;
-    document.getElementById("reverseCode").value = "";
     document.getElementById("modalConfirm").hidden = !a.dangerous;
     document.getElementById("confirmWord").value = "";
     var errEl = document.getElementById("modalErr"); errEl.hidden = true; errEl.textContent = "";
@@ -453,12 +436,8 @@ ${panelThemeCss()}
     });
     var body = { hub: modalState.hub, key: a.key, params: params };
     if (a.dangerous) body.confirmWord = document.getElementById("confirmWord").value;
-    if (a.reverseConfirm) body.reverseCode = document.getElementById("reverseCode").value;
     if (a.dangerous && body.confirmWord !== "CONFIRM") { modalErr("Type CONFIRM to proceed."); return; }
-    dispatchAction(body, function (kind) {
-      if (kind === "reverse") { document.getElementById("modalReverse").hidden = false; modalErr("Enter the reverse code from Discord."); }
-      else modalErr(kind);
-    });
+    dispatchAction(body, function (kind) { modalErr(kind); });
   });
   function modalErr(msg) { var e = document.getElementById("modalErr"); e.textContent = msg; e.hidden = false; }
 

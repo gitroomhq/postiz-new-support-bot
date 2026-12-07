@@ -431,48 +431,31 @@ model BotSettings {
   // { "<actionKey>": "none" | "approval" | "all" }. Missing key = the
   // action's registry default. Edited via /config → Billing → Intercom Actions.
   billingActionLevelsJson Json?
-  // Auto-generated HMAC key for Stripe-panel URL/API tokens (encrypted at
-  // rest via crypto.ts; seeded on first use, never user-entered or shown).
-  panelTokenSecret        String?
-  // Stripe-panel token epoch: minted links/sessions embed it; bumping it
-  // ("Revoke Stripe Panel Links" in /intercom → Maintenance) invalidates every
-  // outstanding link and session instantly.
-  panelTokenEpoch         Int     @default(0)
-  // Admin web-panel (/config + /intercom) token epoch: a SEPARATE lever from
-  // panelTokenEpoch so "Revoke Admin Panel Links" doesn't kill Stripe-panel
-  // links (and vice versa). Admin tokens reuse panelTokenSecret as HMAC key.
-  adminPanelEpoch         Int     @default(0)
   // Stripe dashboard (account-wide web surface at /dashboard). Default OFF:
   // routes answer 404 until an admin enables it from the Dashboard hub.
   dashboardEnabled        Boolean @default(false)
-  // Who may open/enroll into the dashboard: JSON array of { id, name, role }
-  // (Discord user ids are the authority, names snapshotted, role
-  // "admin" | "operator", default admin). Re-checked on EVERY request.
-  dashboardAdminsJson     Json?
-  // Dashboard token HMAC key, SEPARATE from panelTokenSecret: d1 tokens
-  // include enroll links (credential-planting class), so the dashboard gets an
-  // independent secret + rotation lever. Encrypted at rest via crypto.ts.
-  dashboardTokenSecret    String?
-  // Dashboard token/session epoch: bumping it ("Revoke dashboard links" /
-  // LOCKDOWN) kills every outstanding dashboard link and session instantly,
-  // independent of the other two panels.
+  // Dashboard session epoch: bumping it ("Sign everyone out" / LOCKDOWN) ends
+  // every /panel session at once.
   dashboardEpoch          Int     @default(0)
-  // Intercom Queue (/queue, edited via /intercom → Queue): a standalone web
-  // view of the tickets waiting on a teammate reply, signed in with Intercom
-  // OAuth instead of the dashboard login. Ships OFF (routes answer 404).
-  // The OAuth app is its own Developer Hub app: client id here, client secret
-  // encrypted (crypto.ts/Vault). Bumping queueEpoch signs everyone out.
+  // Web sign-in: every page (/support, /queue, /panel) signs in through one
+  // OpenID Connect provider (authentik). Issuer URL, client id and the client
+  // secret (Vault KV sentinel / enc:v1 local) are set in /config; the group
+  // names map a person's groups at the provider to the page they may open.
+  authentikIssuer         String?
+  authentikClientId       String?
+  authentikClientSecret   String?
+  authentikGroupSupport   String  @default("App: Support Dashboard")
+  authentikGroupQueue     String  @default("App: Intercom Queue")
+  authentikGroupAdmin     String  @default("App: Support Admin")
+  authentikGroupOperator  String  @default("App: Billing Operator")
   // Support dashboard (/support, the web /config Support Dashboard hub):
   // staff look customers up, refund, cancel and change billing details.
-  // Signed in through /support in Discord, a DM code and a password. Ships
-  // ON. Bumping supportDashEpoch signs everyone out. supportDashApproval on
-  // queues every support billing action for an admin (ships off).
+  // Ships ON. Bumping supportDashEpoch signs everyone out. supportDashApproval
+  // on queues every support billing action for an admin (ships off).
   supportDashEnabled      Boolean @default(true)
   supportDashEpoch        Int     @default(0)
   supportDashApproval     Boolean @default(false)
   queueEnabled            Boolean @default(false)
-  queueOauthClientId      String?
-  queueOauthClientSecret  String?
   queueEpoch              Int     @default(0)
   // What counts as our reply on top of a human teammate's message (both off:
   // only people count, like the customer-responded state).
@@ -481,15 +464,6 @@ model BotSettings {
   // { teams: [{id,name}], tags: [{id,name}], ticketTypes: [{id,name}] }: never
   // listed in the queue. Names are snapshots for display; ids are the authority.
   queueExclusionsJson     Json?
-  // YubiKey OTP sign-in (Yubico validation protocol). Client ID from
-  // upgrade.yubico.com/getapikey; blank disables the yubikey login path.
-  yubicoClientId          String?
-  // Yubico API secret (8th global secret: Vault KV sentinel / enc:v1 local).
-  // Optional; without it verify responses are TLS-trusted but unsigned.
-  yubicoApiSecret         String?
-  // Optional self-hosted validation server (public https verify URL).
-  // Blank = YubiCloud (https://api.yubico.com/wsapi/2.0/verify).
-  yubicoValidationUrl     String?
   // SLA manager (edited via /intercom → SLA Manager). The bot IS the SLA
   // engine (Intercom Advanced has no native SLAs): rules pick a target, the
   // bot writes it to the slaAttributeName conversation attribute (inbox
@@ -1490,10 +1464,18 @@ model DashboardCredential {
 
 // DB-backed standing sessions (survive deploys). id = SHA-256 hex of the
 // cookie token: a DB dump yields no usable session. 7d idle / 30d absolute.
+// discordUserId holds the sign-in subject of the identity provider (the column
+// kept its name); stepUpAt is the person's last sign-in time; state, authMethod
+// and the credential and activation columns are no longer used.
 model DashboardSession {
   id                 String    @id
   discordUserId      String
   adminName          String
+  email              String    @default("")
+  refreshToken       String    @default("")
+  role               String    @default("")
+  areas              String    @default("")
+  lastVerifiedAt     DateTime  @default(now())
   epoch              Int
   state              String // "locked" | "active"
   authMethod         String // "passkey" | "totp" | "breakglass"
@@ -1682,13 +1664,17 @@ model PostizCreditReset {
 }
 
 // Intercom Queue sign-ins (/queue). Same shape as dashboard_sessions: id =
-// SHA-256 hex of the cookie token, 7d idle / 30d absolute. The teammate is an
-// Intercom admin id; lastVerifiedAt is the last time they were confirmed to
-// still be a seated teammate of the workspace.
+// SHA-256 hex of the cookie token, 7d idle / 30d absolute. adminId is the
+// person's Intercom teammate id when their verified email matches a seated
+// teammate, else their sign-in subject; lastVerifiedAt is the last time the
+// identity provider confirmed them.
 model QueueSession {
   id                String   @id
   adminId           String
   adminName         String
+  email             String   @default("")
+  refreshToken      String   @default("")
+  areas             String   @default("")
   epoch             Int
   uaFirst           String?
   ipFirst           String?
@@ -1703,9 +1689,8 @@ model QueueSession {
   @@map("queue_sessions")
 }
 
-// Support dashboard (/support) passwords: one per Discord user, set at their
-// first sign-in (scrypt, see dashboard/auth/passphrase.ts). An admin resets
-// one from the web /config Support Dashboard hub by deleting the row.
+// Support dashboard passwords of the former Discord sign-in. No longer read or
+// written; the table is left in place.
 model SupportCredential {
   discordUserId String    @id
   name          String
@@ -1719,10 +1704,15 @@ model SupportCredential {
 
 // Support dashboard sign-ins, the queue_sessions pattern: row id = SHA-256 hex
 // of the cookie token, 7d sliding idle / 30d absolute, epoch-revocable.
+// discordUserId holds the sign-in subject of the identity provider (the column
+// kept its name).
 model SupportSession {
   id                String   @id
   discordUserId     String
   name              String
+  email             String   @default("")
+  refreshToken      String   @default("")
+  areas             String   @default("")
   epoch             Int
   uaFirst           String?
   ipFirst           String?

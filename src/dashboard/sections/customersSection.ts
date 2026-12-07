@@ -41,7 +41,7 @@ import {
 
 // Customers: account-wide browse/search, the Customer 360 and the edit
 // surface: create, edit details/tax/locale/metadata, Discord↔Stripe
-// link/unlink (T1) and DELETE (typed CONFIRM + Discord reverse code, then
+// link/unlink (T1) and DELETE (typed CONFIRM + a recent sign-in, then
 // unlinkStripeCustomerEverywhere exactly like CustomersHub). Layout follows
 // the Stripe DETAIL archetype: flat tables in the main column,
 // Insights/Details/Linked accounts stacked label-over-value in the right rail.
@@ -238,7 +238,6 @@ async function customerAction(
   text?: string;
   error?: string;
   fieldErrors?: Record<string, string>;
-  needsReverse?: boolean;
   needsStepUp?: boolean;
   link?: { href: string; label: string };
 }> {
@@ -565,7 +564,7 @@ async function customerAction(
     // then clear every Discord link: exactly the CustomersHub sequence.
     case "section:customers.delete": {
       if (!confirmed) return { ok: false, error: "Type CONFIRM to run this action." };
-      if (!ctx.reverse?.satisfied) return { ok: false, needsReverse: true };
+      if (!ctx.security.stepUpFresh()) return { ok: false, needsStepUp: true };
       await ctx.stripe.deleteCustomer(customerId);
       const unlinked = await ctx.stores.session.unlinkStripeCustomerEverywhere(customerId);
       await ctx.audit(`Customer ${customerId} DELETED in Stripe${unlinked ? `; cleared the link on ${unlinked} Discord user session(s)` : ""}`);
@@ -1702,9 +1701,9 @@ async function detail(
         label: "Delete customer",
         style: "danger",
         dangerous: true,
-        reverseConfirm: true,
         params: { customerId: id },
-        summary: `Permanently deletes ${id} in Stripe; active subscriptions are canceled and this cannot be undone. Discord links are cleared afterwards. Needs the Discord reverse code (/billing → Show destructive-action code).`,
+        summary: `Permanently deletes ${id} in Stripe; active subscriptions are canceled and this cannot be undone. Discord links are cleared afterwards. Needs a recent sign-in.`,
+        stepUp: true,
       },
     ],
   });

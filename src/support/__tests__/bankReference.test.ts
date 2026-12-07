@@ -99,7 +99,7 @@ test("the Reference tab shows the window and each customer's charge with its amo
     now: () => NOW,
   });
   const page = await views.build(
-    { id: "1", name: "Ada", sessionIdHash: "h" },
+    { id: "1", name: "Ada", areas: [], sessionIdHash: "h" },
     { page: "lookup", params: {}, filters: { by: "reference", ref: "FT26307B8P5M", l4: "4242" }, cursor: null }
   );
   const tabs = page?.blocks.find((b) => b.type === "tabs") as { value: string } | undefined;

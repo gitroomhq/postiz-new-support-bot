@@ -1,6 +1,5 @@
-// Client module: action buttons + the action modal (inputs, typed CONFIRM,
-// Discord reverse-code slot). Ported from the admin panel's modal: the same
-// three ceremony slots, plus the queue notice for approval-routed actions.
+// Client module: action buttons + the action modal (inputs, typed CONFIRM),
+// plus the queue notice for approval-routed actions.
 
 export const clientModal = `
 D.modalState = null;
@@ -15,14 +14,6 @@ D.actionBtn = function (a) {
   if (a.disabledReason) {
     b.disabled = true;
     b.title = a.disabledReason;
-    return b;
-  }
-  if (a.special === "passkey-register") {
-    b.addEventListener("click", function (e) {
-      e.stopPropagation();
-      var label = window.prompt("Name this passkey (e.g. MacBook Touch ID):", "") || "";
-      D.passkeyRegister(label, a.params || {});
-    });
     return b;
   }
   if (a.href) {
@@ -51,7 +42,7 @@ D.actionBtn = function (a) {
     });
     return b;
   }
-  var simple = !(a.inputs && a.inputs.length) && !a.dangerous && !a.reverseConfirm && a.mode !== "queue" && !a.confirm;
+  var simple = !(a.inputs && a.inputs.length) && !a.dangerous && a.mode !== "queue" && !a.confirm;
   b.addEventListener("click", function (e) {
     e.stopPropagation();
     if (D.closeAllPops) D.closeAllPops();
@@ -83,12 +74,9 @@ D.dispatchAction = function (body, onErr) {
       D.loadPage();
       D.flashOk(j.queued ? (j.text || "Queued for admin approval.") : (j.text || "Done."), j.link || null);
     } else if (j.needsStepUp) {
-      // Fresh factor required (T2): run the step-up ceremony, then retry the
-      // exact same request once.
-      D.stepUpFlow(function () { D.dispatchAction(body, onErr); });
-    } else if (j.needsReverse) {
-      if (onErr) onErr("reverse");
-      else D.flashErr("This action needs the Discord reverse code; reopen it.");
+      // A fresh sign-in is required (T2): go through the provider, then press
+      // the action again.
+      D.stepUpFlow();
     } else {
       // A section may answer with per-field messages only; show those rather
       // than a bare "Action failed.".
@@ -218,8 +206,6 @@ D.openModal = function (a) {
     }
     inputsEl.appendChild(ctrl);
   });
-  D.q("modalReverse").hidden = !a.reverseConfirm;
-  D.q("reverseCode").value = "";
   D.q("modalConfirm").hidden = !a.dangerous;
   D.q("confirmWord").value = "";
   D.q("modalGo").textContent = a.submitLabel || "Run";
@@ -262,13 +248,9 @@ D.bindModal = function () {
     });
     var body = { key: a.key, params: params };
     if (a.dangerous) body.confirmWord = D.q("confirmWord").value;
-    if (a.reverseConfirm) body.reverseCode = D.q("reverseCode").value;
     if (a.dangerous && body.confirmWord !== "CONFIRM") { D.modalErr("Type CONFIRM to proceed."); return; }
     var go = function () {
-      D.dispatchAction(body, function (kind) {
-        if (kind === "reverse") { D.q("modalReverse").hidden = false; D.modalErr("Enter the reverse code from Discord."); }
-        else D.modalErr(kind);
-      });
+      D.dispatchAction(body, function (kind) { D.modalErr(kind); });
     };
     if (!pending) { go(); return; }
     // A file action reads the bytes here, on Run, so a cancelled modal never

@@ -3,6 +3,8 @@
 // quiet rounded hovers, a centered pill search, whitespace-led content column,
 // hairline-bordered white cards, sentence-case micro-labels.
 
+import { areaSwitchCss } from "./clientAreas";
+
 export function dashboardCss(): string {
   return `
   #app { display:grid; grid-template-columns:222px 1fr; min-height:100vh; }
@@ -395,8 +397,6 @@ export function dashboardCss(): string {
   .logincard .btn.wide { width:100%; margin-top:14px; padding:8px 12px; }
   .logincard .small { font-size:12.5px; text-align:center; margin-top:12px; }
   .logincard .error { margin:10px 0 0; }
-  .qrbox { text-align:center; }
-  .qrbox svg { width:230px; height:230px; border-radius:10px; border:1px solid var(--border); }
 
   /* ---- dispute evidence workbench ---- */
   .evgroup { border:1px solid var(--border); border-radius:var(--radius); margin:0 0 10px; background:var(--surface); }
@@ -451,5 +451,6 @@ export function dashboardCss(): string {
     .palpop { width:calc(100vw - 24px); max-width:calc(100vw - 24px); }
   }
   @media (max-width:560px) { .topbar .who { display:none; } }
+  ${areaSwitchCss()}
   `;
 }

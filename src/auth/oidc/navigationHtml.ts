@@ -2,8 +2,8 @@ import { stripeBaseCss } from "../../dashboard/html/stripeTheme";
 
 // Navigate in the document rather than with a 3xx Location header. The public
 // proxy currently replaces Location on every response, including /health.
-// A 200 page keeps OAuth navigation and cookies working through that proxy.
-export function renderQueueNavigation(destination: string, nonce: string): string {
+// A 200 page keeps sign-in navigation and cookies working through that proxy.
+export function renderSignInNavigation(destination: string, nonce: string): string {
   const url = destination.replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[char]!);
@@ -15,7 +15,7 @@ export function renderQueueNavigation(destination: string, nonce: string): strin
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="refresh" content="0;url=${url}">
-<title>Intercom Queue</title>
+<title>Signing in</title>
 <style nonce="${nonce}">
 ${stripeBaseCss()}
 body { display:grid; place-items:center; padding:24px; }
@@ -26,7 +26,7 @@ h1 { font-size:20px; }
 </head>
 <body>
 <main>
-<h1>Intercom Queue</h1>
+<h1>Signing in</h1>
 <p>Opening the next page...</p>
 <a href="${url}" rel="noreferrer">Continue</a>
 </main>

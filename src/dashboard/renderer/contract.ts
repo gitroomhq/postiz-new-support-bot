@@ -107,7 +107,6 @@ export interface ActionButton {
   dangerous?: boolean; // typed-CONFIRM in the web modal (T1)
   confirm?: boolean; // open the dialog (summary + submit) even with nothing to type
   stepUp?: boolean; // fresh-factor re-assert required (T2): client runs the step-up flow first
-  reverseConfirm?: boolean; // ALSO requires the Discord reverse code (T3)
   mode?: "direct" | "queue"; // advisory rendering ("(request approval)"): server re-checks
   inputs?: InputField[];
   // The modal's submit button text; "Run" when absent.
@@ -120,9 +119,6 @@ export interface ActionButton {
   params?: Record<string, unknown>;
   summary?: string;
   disabledReason?: string; // render disabled with a tooltip instead of hiding
-  // Client-special flows that need browser APIs (WebAuthn) instead of the
-  // generic modal: "passkey-register" runs the create() ceremony.
-  special?: "passkey-register";
   // Link-button: navigates to a page instead of POSTing an action (composer
   // entry points). Mutually exclusive with inputs/params: nothing is posted.
   ref?: ObjectRef;
@@ -244,15 +240,6 @@ export interface EmptyBlock {
   title: string;
   hint?: string;
 }
-// Inline-SVG QR (TOTP enrollment). The server pre-renders the module matrix
-// into one path string; the client just draws <svg viewBox><path d>. Geometry
-// only: CSP-safe, no images.
-export interface QrBlock {
-  type: "qr";
-  path: string; // SVG path data
-  size: number; // viewBox edge (modules incl. quiet zone)
-  caption?: string;
-}
 // Lazily-hydrated chart: the page ships only {key, window}; the client POSTs
 // `series` and draws inline SVG (area/bars/line). Keeps view builds <500ms.
 export interface ChartBlock {
@@ -321,7 +308,6 @@ export type Block =
   | TimelineBlock
   | NoticeBlock
   | EmptyBlock
-  | QrBlock
   | ChartBlock
   | TabsBlock
   | EvidenceBlock;
@@ -395,7 +381,6 @@ export interface ActionRequest {
   key: string;
   params?: Record<string, unknown>;
   confirmWord?: string;
-  reverseCode?: string;
 }
 
 export interface ActionResult {
@@ -403,7 +388,6 @@ export interface ActionResult {
   text?: string;
   error?: string;
   fieldErrors?: Record<string, string>;
-  needsReverse?: boolean; // destructive reverseConfirm gate not yet satisfied
   needsStepUp?: boolean; // fresh-factor re-assert (T2) not fresh: client runs step-up, then retries
   queued?: boolean; // routed into the approval queue
   // Small binary download riding the JSON action channel (quote PDFs). The
@@ -414,15 +398,7 @@ export interface ActionResult {
   link?: { href: string; label: string };
 }
 
-export type DashboardUiState = "locked" | "active" | "expired" | "login";
-
-export interface ActivationStatusResponse {
-  state: DashboardUiState;
-  adminName: string;
-  activationCode?: string; // present only while locked
-  passkey?: boolean; // login mode: is the passkey ceremony available?
-  yubikey?: boolean; // login mode: is YubiKey OTP sign-in configured?
-}
+export type DashboardUiState = "active" | "expired" | "login";
 
 export interface NavBadgesResponse {
   badges: Record<string, string>; // NavItem.key → count label

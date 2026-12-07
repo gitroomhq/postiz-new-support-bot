@@ -346,9 +346,9 @@ export async function detail(ctx: DashboardCtx, deps: DisputesDeps, id: string):
     label: "Accept as lost",
     style: "danger",
     dangerous: true,
-    reverseConfirm: true,
     params: { disputeId: id },
-    summary: `Accept ${id} (${ctx.stripe.formatAmount(dispute.amount, dispute.currency)}, ${dispute.reason}): the dispute closes as LOST immediately, the funds stay withdrawn and no evidence can be submitted afterwards. Irreversible. Needs the Discord reverse code (/billing → Show destructive-action code).`,
+    summary: `Accept ${id} (${ctx.stripe.formatAmount(dispute.amount, dispute.currency)}, ${dispute.reason}): the dispute closes as LOST immediately, the funds stay withdrawn and no evidence can be submitted afterwards. Irreversible. Needs a recent sign-in.`,
+    stepUp: true,
     ...(pkg.terminal ? { disabledReason: `Dispute is already ${dispute.status}.` } : {}),
   });
   actions.push({
@@ -538,7 +538,7 @@ export function submitButton(
     pkg.submissions > 0
       ? `⚠ Evidence was already submitted ${pkg.submissions}×: banks typically accept only ONE submission; resubmit only if Stripe support advised it.`
       : "Banks typically allow exactly one submission; make sure the staged evidence is complete.",
-    "This cannot be recalled, so it asks you to re-assert your passkey first.",
+    "This cannot be recalled, so it asks you to sign in again first.",
   ]
     .filter(Boolean)
     .join(" ");
@@ -551,19 +551,15 @@ export function submitButton(
     key: "section:disputes.submit",
     label: "Submit evidence",
     style: "primary",
-    // A fresh-factor re-assert rather than the Discord reverse code plus a
-    // typed CONFIRM.
+    // A recent sign-in rather than a typed CONFIRM.
     //
     // This is the one irreversible action on the dispute path that is also
     // ROUTINE: it happens on every dispute we answer, and a ceremony that has
-    // to be performed constantly stops being read. The factor is not weaker
-    // for being quicker. A passkey is hardware-bound and phishing-resistant
-    // and proves someone is physically present at this browser, where the
-    // reverse code is a shared secret read off a Discord channel and typed in.
+    // to be performed constantly stops being read.
     //
     // The genuinely destructive neighbours, Accept as lost and the refund
-    // actions, keep the full ceremony: those are rare, and rarity is what
-    // makes a heavy ceremony something an operator still notices.
+    // actions, keep the typed CONFIRM on top: those are rare, and rarity is
+    // what makes a heavy ceremony something an operator still notices.
     stepUp: true,
     params: { disputeId: d.id },
     summary,

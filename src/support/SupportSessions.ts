@@ -15,8 +15,15 @@ const MAX_SESSIONS_GLOBAL = 300;
 
 export interface SupportSessionView {
   idHash: string;
-  discordUserId: string;
+  // The sign-in subject at the identity provider (the column is still called
+  // discordUserId).
+  subject: string;
   name: string;
+  email: string;
+  // The dashboard areas the person's groups open, comma separated.
+  areas: string;
+  // Encrypted; empty on a session of the former sign-in, which is refused.
+  refreshToken: string;
   lastVerifiedAt: Date;
   createdAt: Date;
 }
@@ -37,15 +44,27 @@ export class SupportSessions {
 
   // Returns the raw cookie token (it exists only in the Set-Cookie header from
   // here on).
-  async create(input: { discordUserId: string; name: string; epoch: number; ip?: string | null; ua?: string | null }): Promise<string> {
-    await this.enforceCaps(input.discordUserId);
+  async create(input: {
+    subject: string;
+    name: string;
+    email: string;
+    areas: string;
+    refreshToken: string | null;
+    epoch: number;
+    ip?: string | null;
+    ua?: string | null;
+  }): Promise<string> {
+    await this.enforceCaps(input.subject);
     const token = randomBytes(32).toString("base64url");
     const now = new Date(this.now());
     await this.prisma.supportSession.create({
       data: {
         id: hashSupportToken(token),
-        discordUserId: input.discordUserId,
+        discordUserId: input.subject,
         name: input.name.slice(0, 200),
+        email: input.email.slice(0, 200),
+        areas: input.areas.slice(0, 80),
+        refreshToken: input.refreshToken ?? "",
         epoch: input.epoch,
         uaFirst: input.ua?.slice(0, 300) ?? null,
         ipFirst: input.ip?.slice(0, 60) ?? null,
@@ -93,20 +112,23 @@ export class SupportSessions {
       entry.row = row;
       entry.cachedAt = now;
     }
-    return { idHash, discordUserId: row.discordUserId, name: row.name, lastVerifiedAt: row.lastVerifiedAt, createdAt: row.createdAt };
+    return { idHash, subject: row.discordUserId, name: row.name, email: row.email, areas: row.areas, refreshToken: row.refreshToken, lastVerifiedAt: row.lastVerifiedAt, createdAt: row.createdAt };
   }
 
-  // The teammate was confirmed again (still in the server, still staff).
-  async markVerified(idHash: string, name: string): Promise<void> {
+  // The identity provider confirmed the person again; it may hand out a new
+  // refresh token.
+  async markVerified(idHash: string, update: { name: string; email: string; areas: string; refreshToken: string | null }): Promise<void> {
     const at = new Date(this.now());
+    const data = {
+      lastVerifiedAt: at,
+      name: update.name.slice(0, 200),
+      email: update.email.slice(0, 200),
+      areas: update.areas.slice(0, 80),
+      ...(update.refreshToken ? { refreshToken: update.refreshToken } : {}),
+    };
     const entry = this.cache.get(idHash);
-    if (entry) {
-      entry.row.lastVerifiedAt = at;
-      entry.row.name = name.slice(0, 200);
-    }
-    await this.prisma.supportSession
-      .updateMany({ where: { id: idHash }, data: { lastVerifiedAt: at, name: name.slice(0, 200) } })
-      .catch(() => this.cache.delete(idHash));
+    if (entry) Object.assign(entry.row, data);
+    await this.prisma.supportSession.updateMany({ where: { id: idHash }, data }).catch(() => this.cache.delete(idHash));
   }
 
   async delete(idHash: string): Promise<void> {
@@ -114,10 +136,10 @@ export class SupportSessions {
     await this.prisma.supportSession.deleteMany({ where: { id: idHash } });
   }
 
-  // Every session of one teammate (password reset, lost staff role).
-  async deleteForUser(discordUserId: string): Promise<number> {
-    for (const [id, entry] of this.cache) if (entry.row.discordUserId === discordUserId) this.cache.delete(id);
-    const res = await this.prisma.supportSession.deleteMany({ where: { discordUserId } });
+  // Every session of one person (lost group).
+  async deleteForUser(subject: string): Promise<number> {
+    for (const [id, entry] of this.cache) if (entry.row.discordUserId === subject) this.cache.delete(id);
+    const res = await this.prisma.supportSession.deleteMany({ where: { discordUserId: subject } });
     return res.count;
   }
 

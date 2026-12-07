@@ -1,48 +1,6 @@
-import type { PrismaClient, SupportAction, SupportCredential, SupportLookup } from "../generated/prisma/client";
+import type { PrismaClient, SupportAction, SupportLookup } from "../generated/prisma/client";
 import type { BillingApproval } from "../bot/billing/ApprovalStore";
 import { changedFields, fieldPhrase, parseStoredDetails } from "../bot/billing/customerDetails";
-
-// Support dashboard passwords: one scrypt hash per Discord user, set at their
-// first sign-in. Hashes are not secrets (no reversible material).
-export class SupportCredentials {
-  constructor(private prisma: Pick<PrismaClient, "supportCredential">) {}
-
-  async get(discordUserId: string): Promise<SupportCredential | null> {
-    return this.prisma.supportCredential.findUnique({ where: { discordUserId } });
-  }
-
-  // Only ever creates: a password is set once, and changed by an admin reset
-  // (delete) followed by a new first sign-in. False when one already exists.
-  async create(discordUserId: string, name: string, passwordHash: string): Promise<boolean> {
-    try {
-      await this.prisma.supportCredential.create({
-        data: { discordUserId, name: name.slice(0, 200), passwordHash, lastLoginAt: new Date() },
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async touchLogin(discordUserId: string, name: string): Promise<void> {
-    await this.prisma.supportCredential
-      .updateMany({ where: { discordUserId }, data: { lastLoginAt: new Date(), name: name.slice(0, 200) } })
-      .catch(() => undefined);
-  }
-
-  async reset(discordUserId: string): Promise<boolean> {
-    const res = await this.prisma.supportCredential.deleteMany({ where: { discordUserId } });
-    return res.count > 0;
-  }
-
-  async list(offset: number, limit: number): Promise<{ rows: SupportCredential[]; total: number }> {
-    const [rows, total] = await Promise.all([
-      this.prisma.supportCredential.findMany({ orderBy: { name: "asc" }, skip: offset, take: limit }),
-      this.prisma.supportCredential.count(),
-    ]);
-    return { rows, total };
-  }
-}
 
 export type LookupVia = "email" | "customer" | "postiz" | "card" | "reference" | "recent" | "link";
 

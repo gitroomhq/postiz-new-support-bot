@@ -3,12 +3,13 @@ import { dashboardCss } from "../../dashboard/html/styles";
 import { clientCore } from "../../dashboard/html/clientCore";
 import { clientBlocks } from "../../dashboard/html/clientBlocks";
 import { clientModal } from "../../dashboard/html/clientModal";
+import { areaSwitchJs } from "../../dashboard/html/clientAreas";
 import { supportClient } from "./supportClient";
 
 // Self-contained HTML shell for the support dashboard (/support). Same
 // substrate as the dashboard and the queue: inline CSS + vanilla JS under a
 // per-response CSP nonce, zero external requests, the dashboard's theme and
-// block renderer. Its own sign-in (Discord code, DM code, password), cookie
+// block renderer. Its own session, cookie
 // and sidebar.
 
 export function renderSupportShell(ctx: { nonce: string }): string {
@@ -36,14 +37,11 @@ ${supportCss()}
 </div>
 <div id="login" class="overlay" hidden>
   <div class="card logincard">
-    <h2 id="loginTitle">Support</h2>
-    <p class="muted" id="loginHint"></p>
+    <h2>Support</h2>
+    <p class="muted">Sign in with your Postiz account.</p>
     <div id="loginErr" class="error" hidden></div>
-    <div class="lfield" id="codeWrap" hidden><label for="codeIn" id="codeLabel">Code</label><input type="text" id="codeIn" class="codein" autocomplete="one-time-code" spellcheck="false" maxlength="20"></div>
-    <div class="lfield" id="pwWrap" hidden><label for="pwIn">Password</label><input type="password" id="pwIn" autocomplete="current-password" maxlength="200"></div>
-    <div class="lfield" id="pw2Wrap" hidden><label for="pw2In">Repeat password</label><input type="password" id="pw2In" autocomplete="new-password" maxlength="200"></div>
-    <p class="muted small" id="pwRule" hidden>At least 12 characters.</p>
-    <button class="btn primary wide" id="loginGo" type="button">Continue</button>
+    <a class="btn primary wide" id="loginGo" href="/auth/start?app=support" hidden>Sign in</a>
+    <p class="muted small" id="loginNotReady" hidden>Sign-in is not set up yet. An admin finishes it in /config.</p>
   </div>
 </div>
 <div id="app" hidden>
@@ -71,7 +69,6 @@ ${supportCss()}
   <div class="summary" id="modalSummary"></div>
   <p class="muted" id="modalQueue" hidden></p>
   <div id="modalInputs"></div>
-  <div id="modalReverse" hidden><input type="text" id="reverseCode" autocomplete="off"></div>
   <div id="modalConfirm" hidden>
     <label>Type CONFIRM to proceed</label>
     <input type="text" id="confirmWord" autocomplete="off">
@@ -88,6 +85,7 @@ ${supportCss()}
 ${clientCore}
 ${clientBlocks}
 ${clientModal}
+${areaSwitchJs}
 ${supportClient}
 })();
 </script>
@@ -103,9 +101,6 @@ function supportCss(): string {
   .topbar .who { margin-right:auto; }
   .logincard { text-align:left !important; min-width:min(380px, 100%); }
   .logincard .error { margin:8px 0 12px; }
-  .logincard .lfield { margin:0 0 12px; }
-  .logincard label { display:block; font-size:13px; font-weight:500; color:var(--heading); margin:0 0 5px; }
-  .logincard .codein { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:20px; letter-spacing:.16em; text-align:center; }
   .logincard .small { font-size:13px; margin:-4px 0 12px; }
   .section.kv + .section { margin-top:28px; }
 
