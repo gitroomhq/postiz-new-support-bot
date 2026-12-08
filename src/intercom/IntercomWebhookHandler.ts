@@ -35,10 +35,11 @@ export class DeferEchoError extends Error {
 // that instructs the operator what to subscribe in the Developer Hub (panel,
 // secrets-modal follow-up). Subscriptions are Developer-Hub-only (no public
 // API), so drift between instruction texts silently disables features.
-// Over-subscribing is harmless: accept() drops anything not in this list
-// BEFORE it reaches Temporal, so "click everything" costs only the HTTP
-// delivery itself (conversation.user.replied is the noisiest extra: it fires
-// once per customer message the bridge mirrors).
+// Subscribe only what is used: accept() drops the rest before it reaches
+// Temporal, but every delivery still crosses the wire with its body
+// (api.request.completed carried a usable token id until Intercom's
+// 2026-11-30 fix). A topic neither the bridge nor the queue uses is named
+// once per process so it gets unsubscribed.
 export const INTERCOM_WEBHOOK_TOPICS = [
   "conversation.admin.replied",
   "conversation.operator.replied",
@@ -76,6 +77,10 @@ const MAX_DEFER_ATTEMPTS = INTERCOM_MAX_ECHO_DEFERS;
 const EXTRA_HANDLED_TOPICS = ["conversation_part.redacted"] as const;
 
 const HANDLED_TOPICS: ReadonlySet<string> = new Set([...INTERCOM_WEBHOOK_TOPICS, ...EXTRA_HANDLED_TOPICS]);
+
+// The queue page also listens to conversation and ticket topics the bridge
+// drops (a tag or priority change).
+const isQueueTopic = (topic: string): boolean => topic.startsWith("conversation") || topic.startsWith("ticket.");
 
 // Discord "Unknown Message": the relayed/origin message is already gone.
 const DISCORD_UNKNOWN_MESSAGE = 10008;
@@ -133,6 +138,8 @@ export class IntercomWebhookHandler {
   // per event).
   private lastInboundStampMs = 0;
   private wbLog = log.child("intercom:webhook");
+  // Unused topics already named this process (see INTERCOM_WEBHOOK_TOPICS).
+  private namedUnusedTopics = new Set<string>();
 
   constructor(
     private settingsStore: SettingsStore,
@@ -280,7 +287,10 @@ export class IntercomWebhookHandler {
     // Temporal signal / inbox workflow (conversation.user.replied alone would
     // otherwise fire once per mirrored customer message). process() keeps its
     // unknown-topic default as a backstop.
-    if (!HANDLED_TOPICS.has(topic)) return true;
+    if (!HANDLED_TOPICS.has(topic)) {
+      if (!isQueueTopic(topic)) this.nameUnusedTopic(topic);
+      return true;
+    }
     if (this.temporalProducers?.routable()) {
       // Per-item serialization key: conversation id for conversation.* topics,
       // ticket id for ticket.*: handlers are convergent/damped, so distinct
@@ -307,8 +317,15 @@ export class IntercomWebhookHandler {
     return true;
   }
 
+  // Topic name only: the body may hold credential-shaped fields.
+  private nameUnusedTopic(topic: string): void {
+    if (this.namedUnusedTopics.has(topic) || this.namedUnusedTopics.size >= 50) return;
+    this.namedUnusedTopics.add(topic);
+    this.wbLog.warn("intercom webhook topic not used: unsubscribe it in the Developer Hub", { "webhook.topic": topic.slice(0, 100) });
+  }
+
   private notifyQueue(topic: string, event: IntercomWebhookEvent): void {
-    if (!this.queueListener || !(topic.startsWith("conversation") || topic.startsWith("ticket."))) return;
+    if (!this.queueListener || !isQueueTopic(topic)) return;
     const itemId = (event.data?.item as { id?: unknown } | undefined)?.id;
     if (typeof itemId !== "string" && typeof itemId !== "number") return;
     try {

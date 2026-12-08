@@ -3,7 +3,7 @@ import * as Sentry from "@sentry/node";
 // Leveled logger with scope + context fields, backed by Sentry Logs, plus the
 // Sentry SDK lifecycle (init/reconfigure/shutdown). The DSN and all knobs live
 // in BotSettings (deploy has no editable .env), so initSentry runs after
-// SettingsStore.load() — anything logged before that goes to stdout only.
+// SettingsStore.load(): anything logged before that goes to stdout only.
 //
 // OpenTelemetry auto-instrumentation (http/express/pg) still works despite the
 // late init because the process starts with `--require @sentry/node/preload`
@@ -50,7 +50,7 @@ export function appRelease(): string {
 }
 
 // The Integration interface lives in @sentry/core, which pnpm's strict layout
-// hides from the app — derive it from the init options instead.
+// hides from the app: derive it from the init options instead.
 type SentryIntegration = Extract<
   NonNullable<NonNullable<Parameters<typeof Sentry.init>[0]>["integrations"]>,
   unknown[]
@@ -79,6 +79,10 @@ export function initSentry(cfg: SentryRuntimeConfig): void {
       // keep noise down. Our own Logger bypasses console entirely (see the
       // output contract above). Self-disables when enableLogs is false.
       Sentry.consoleLoggingIntegration({ levels: ["warn", "error"] }),
+      // Request bodies never leave: webhook bodies carry credential-shaped
+      // fields and panel POSTs carry typed secrets. scrubSentryEvent drops
+      // request.data as well, for anything captured some other way.
+      Sentry.httpIntegration({ maxIncomingRequestBodySize: "none" }),
     ];
     if (cfg.profilesSampleRate > 0) {
       const profiling = loadProfilingIntegration();
@@ -106,11 +110,11 @@ export function initSentry(cfg: SentryRuntimeConfig): void {
       // query params (single-use panel token in ?t=, oauth code/state) and
       // secret-keyed headers/fields out of every outgoing event.
       beforeSend: (event) => {
-        scrubEvent(event as MutableSentryEvent);
+        scrubSentryEvent(event as MutableSentryEvent);
         return event;
       },
       beforeSendTransaction: (event) => {
-        scrubEvent(event as MutableSentryEvent);
+        scrubSentryEvent(event as MutableSentryEvent);
         return event;
       },
     });
@@ -143,7 +147,7 @@ export type SentryReconfigureResult =
 // sampler and log gate read client.getOptions() per call, so tracesSampleRate,
 // environment, sendDefaultPii and the enableLogs gate are live-mutable.
 // Swapping the DSN of an active client is not (OTel tracer provider can't be
-// re-registered) — that needs a restart.
+// re-registered): that needs a restart.
 export async function reconfigureSentry(cfg: SentryRuntimeConfig): Promise<SentryReconfigureResult> {
   const client = Sentry.getClient();
   if (!sentryEnabled || !client) {
@@ -190,7 +194,7 @@ export async function captureFatal(err: unknown): Promise<void> {
   await Sentry.flush(2000).catch(() => {});
 }
 
-// /config "Send test event" — the smoke test for "nothing appears in Sentry".
+// /config "Send test event": the smoke test for "nothing appears in Sentry".
 export async function sendSentryTestEvent(source: string): Promise<{ eventId: string; flushed: boolean } | null> {
   if (!sentryEnabled) return null;
   const eventId = Sentry.withScope((scope) => {
@@ -203,7 +207,7 @@ export async function sendSentryTestEvent(source: string): Promise<{ eventId: st
 
 // Env for spawned helper processes (Stripe MCP server): the SDK natively
 // consumes all of these at init, including SENTRY_TRACE/SENTRY_BAGGAGE, which
-// become the propagation context — so the child's spans join the trace that
+// become the propagation context, so the child's spans join the trace that
 // was active when this snapshot was taken.
 export function sentrySubprocessEnv(cfg: SentryRuntimeConfig): Record<string, string> {
   if (!cfg.dsn) return {};
@@ -255,7 +259,7 @@ function scalarizeFields(fields: LogFields): Record<string, string | number | bo
 }
 
 // --- secret redaction (defense-in-depth for stdout + Sentry) -----------------
-// Nothing here should be the primary defense — the rule is still "never pass a
+// Nothing here should be the primary defense: the rule is still "never pass a
 // secret into a log field". This is the backstop for the overlooked call and
 // the exception whose message/stack embeds a credential.
 
@@ -297,7 +301,7 @@ function sanitizeUrl(url: string): string {
 }
 
 // Backstop scrub for a string that is about to leave the process by a route
-// other than a log line — a Discord panel field, a stored error reason. Same
+// other than a log line: a Discord panel field, a stored error reason. Same
 // two passes the log/Sentry scrubbers use; still not a licence to put a secret
 // in one.
 export function redactSecrets(s: string): string {
@@ -305,15 +309,15 @@ export function redactSecrets(s: string): string {
 }
 
 // Sentry beforeSend/beforeSendTransaction scrubber. Typed loosely against the
-// SDK's event shape so it can mutate URL/message/headers/exception in place.
-interface MutableSentryEvent {
+// SDK's event shape so it can mutate URL/message/headers/body/exception in place.
+export interface MutableSentryEvent {
   message?: string;
   transaction?: string;
-  request?: { url?: string; query_string?: string; headers?: Record<string, unknown>; cookies?: unknown };
+  request?: { url?: string; query_string?: string; headers?: Record<string, unknown>; cookies?: unknown; data?: unknown };
   exception?: { values?: Array<{ value?: string }> };
   contexts?: Record<string, Record<string, unknown> | undefined>;
 }
-function scrubEvent(event: MutableSentryEvent): void {
+export function scrubSentryEvent(event: MutableSentryEvent): void {
   try {
     if (typeof event.message === "string") event.message = redactSecretString(event.message);
     if (typeof event.transaction === "string") event.transaction = sanitizeUrl(event.transaction);
@@ -327,6 +331,7 @@ function scrubEvent(event: MutableSentryEvent): void {
         }
       }
       if (req.cookies) req.cookies = REDACTED;
+      delete req.data;
     }
     for (const val of event.exception?.values ?? []) {
       if (typeof val.value === "string") val.value = redactSecretString(val.value);
@@ -344,7 +349,7 @@ function scrubEvent(event: MutableSentryEvent): void {
 }
 
 export interface LoggerOptions {
-  // MCP servers speak their protocol on stdout — route every level to stderr.
+  // MCP servers speak their protocol on stdout: route every level to stderr.
   stream?: "stdout" | "stderr";
 }
 
