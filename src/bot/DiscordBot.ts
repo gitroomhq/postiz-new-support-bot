@@ -62,6 +62,7 @@ import { AuditLogger } from "./AuditLogger";
 import { KnowledgeBaseScheduler } from "./KnowledgeBaseScheduler";
 import { StripeWebhookHandler } from "./StripeWebhookHandler";
 import { CallbackServer } from "../server/CallbackServer";
+import { homeGuildId, isHomeAdmin, isHomeGuild, isHomeMember, leaveIfForeign } from "./homeGuild";
 import { BillingCategory } from "../categories/BillingCategory";
 import { BaseCategory, TicketContext } from "../categories/BaseCategory";
 import { IntercomSyncService, BridgeSourceMessage, isIntercomExempt } from "../intercom/IntercomSyncService";
@@ -438,8 +439,8 @@ export class DiscordBot {
   // null when they are not or left the server. Throws when Discord cannot be
   // asked, so a session survives a short outage instead of ending.
   async staffMemberById(discordUserId: string): Promise<{ name: string } | null> {
-    const guild = this.client.guilds.cache.first();
-    if (!guild) throw new Error("not in a server yet");
+    const guild = this.client.guilds.cache.get(homeGuildId());
+    if (!guild) throw new Error("not in the home server yet");
     let member: GuildMember;
     try {
       member = await guild.members.fetch(discordUserId);
@@ -451,9 +452,31 @@ export class DiscordBot {
     return this.isStaffMember(member) ? { name: member.displayName } : null;
   }
 
+  // Whether a user is an Administrator of the home server right now (the
+  // admin panel's bridge from a dashboard session). False when Discord cannot
+  // say: the bridge fails closed, the panel's own Discord sign-in remains.
+  async homeAdminById(discordUserId: string): Promise<boolean> {
+    const guild = this.client.guilds.cache.get(homeGuildId());
+    if (!guild) return false;
+    const member = await guild.members.fetch(discordUserId).catch(() => null);
+    return !!member && member.permissions.has(PermissionFlagsBits.Administrator);
+  }
+
   private setupEventHandlers(): void {
     this.client.once("ready", () => {
       this.discordLog.info("bot ready", { "bot.tag": this.client.user?.tag ?? "" });
+      const homePresent = this.client.guilds.cache.has(homeGuildId());
+      if (!homePresent) {
+        this.discordLog.error("the bot is not in its home server", undefined, { "discord.guild_id": homeGuildId() });
+      }
+      for (const guild of this.client.guilds.cache.values()) {
+        void leaveIfForeign(guild, "ready", homePresent);
+      }
+    });
+
+    // The new server is in the cache already, so "home present" is asked by id.
+    this.client.on("guildCreate", (guild) => {
+      void leaveIfForeign(guild, "guildCreate", this.client.guilds.cache.has(homeGuildId()));
     });
 
     this.client.on("interactionCreate", (interaction) => {
@@ -462,6 +485,7 @@ export class DiscordBot {
 
     // Reconcile ticket status with actions taken outside the bot's own UI.
     this.client.on("guildMemberRemove", (member) => {
+      if (!isHomeMember(member)) return;
       this.handleMemberLeave(member).catch((e) => this.reportHandlerError("guildMemberRemove", e));
     });
 
@@ -469,15 +493,19 @@ export class DiscordBot {
     // removal reopens the ones the block closed. An uncached member's update
     // arrives as guildMemberAvailable, with no earlier roles to compare.
     this.client.on("guildMemberUpdate", (oldMember, newMember) => {
+      if (!isHomeMember(newMember)) return;
       this.handleMemberBlockChange(oldMember, newMember).catch((e) => this.reportHandlerError("guildMemberUpdate", e));
     });
 
     this.client.on("guildMemberAvailable", (member) => {
       if (member.partial) return; // the GuildMember partial is off, so never in practice
+      if (!isHomeMember(member)) return;
       this.handleMemberBlockChange(null, member).catch((e) => this.reportHandlerError("guildMemberAvailable", e));
     });
 
+    // Ticket threads live in the home server only.
     this.client.on("messageCreate", (message) => {
+      if (!isHomeGuild(message.guildId)) return;
       this.handleMessage(message).catch((e) => this.reportHandlerError("messageCreate", e));
     });
 
@@ -485,14 +513,17 @@ export class DiscordBot {
     // correction parts (Intercom has no part-edit API). A customer deleting a
     // leaked secret must not leave it silently frozen in the Intercom copy.
     this.client.on("messageUpdate", (_oldMessage, newMessage) => {
+      if (!isHomeGuild(newMessage.guildId)) return;
       this.handleMessageEdit(newMessage).catch((e) => this.reportHandlerError("messageUpdate", e));
     });
 
     this.client.on("messageDelete", (message) => {
+      if (!isHomeGuild(message.guildId)) return;
       this.handleMessageDelete(message).catch((e) => this.reportHandlerError("messageDelete", e));
     });
 
     this.client.on("threadUpdate", (oldThread, newThread) => {
+      if (!isHomeGuild(newThread.guildId)) return;
       this.handleThreadUpdate(oldThread, newThread).catch((e) => this.reportHandlerError("threadUpdate", e));
     });
   }
@@ -1026,6 +1057,13 @@ export class DiscordBot {
   }
 
   private async handleInteraction(interaction: Interaction): Promise<void> {
+    // Another server is refused before any handler runs: its Administrators
+    // are nobody here. DMs pass on, and every admin and staff gate refuses
+    // them (no home-server member behind them).
+    if (interaction.guildId && !isHomeGuild(interaction.guildId)) {
+      await this.refuseForeignInteraction(interaction);
+      return;
+    }
     await withDiscordSpan(this.interactionSpanCtx(interaction), async () => {
       if (interaction.isChatInputCommand()) {
         await this.handleCommand(interaction);
@@ -2240,18 +2278,34 @@ export class DiscordBot {
 
   // ---- Permission helpers ----
 
+  private async refuseForeignInteraction(interaction: Interaction): Promise<void> {
+    this.discordLog.warn("interaction from another server refused", {
+      "discord.guild_id": interaction.guildId ?? "",
+      "discord.user_id": interaction.user.id,
+      "discord.interaction_type": interaction.type,
+      "discord.command": interaction.isCommand() || interaction.isAutocomplete() ? interaction.commandName : "",
+      "discord.custom_id": interaction.isMessageComponent() || interaction.isModalSubmit() ? interaction.customId : "",
+    });
+    if (interaction.isAutocomplete()) {
+      await interaction.respond([]).catch(() => undefined);
+    } else if (interaction.isRepliable()) {
+      await interaction.reply({ content: "This bot only works in the Postiz server.", flags: 64 }).catch(() => undefined);
+    }
+  }
+
   private async fetchMember(interaction: Interaction): Promise<GuildMember | null> {
     if (!interaction.guild) return null;
     return interaction.guild.members.fetch(interaction.user.id).catch(() => null);
   }
 
   private isAdmin(interaction: ButtonInteraction | StringSelectMenuInteraction | RoleSelectMenuInteraction | ChannelSelectMenuInteraction | ChatInputCommandInteraction | ModalSubmitInteraction): boolean {
-    return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ?? false;
+    return isHomeAdmin(interaction);
   }
 
-  // Staff = Administrator or a member of any escalation-tier role (legacy support
-  // role while no tiers are configured).
+  // Staff = a home-server member who is Administrator or holds any
+  // escalation-tier role (legacy support role while no tiers are configured).
   private isStaffMember(member: GuildMember): boolean {
+    if (!isHomeMember(member)) return false;
     if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
     return this.tierStore
       .staffRoleIds(this.settingsStore.supportRoleId())
@@ -5917,7 +5971,7 @@ export class DiscordBot {
       await interaction.deferReply({ flags: 64 });
       // /config is admin-gated at the entry point, but this is destructive and
       // irreversible, so the handler re-checks rather than trusting that.
-      if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+      if (!this.isAdmin(interaction)) {
         await interaction.editReply({
           embeds: [makeEmbed("Administrator permission is required to rebuild analytics.", COLORS.danger)],
         });
@@ -7619,10 +7673,16 @@ export class DiscordBot {
     for (let attempt = 0; attempt < delays.length; attempt++) {
       if (delays[attempt] > 0) await new Promise((r) => setTimeout(r, delays[attempt]));
       try {
-        await this.rest.put(Routes.applicationCommands(this.config.discord.clientId), {
+        // The home server only. The global set is emptied, so no other
+        // server (or DM) is offered a command at all.
+        await this.rest.put(Routes.applicationGuildCommands(this.config.discord.clientId, homeGuildId()), {
           body: commands,
         });
-        this.discordLog.info("slash commands registered", { "commands.count": commands.length });
+        await this.rest.put(Routes.applicationCommands(this.config.discord.clientId), { body: [] });
+        this.discordLog.info("slash commands registered", {
+          "commands.count": commands.length,
+          "discord.guild_id": homeGuildId(),
+        });
         return;
       } catch (e) {
         const last = attempt === delays.length - 1;

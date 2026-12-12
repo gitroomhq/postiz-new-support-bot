@@ -8,7 +8,6 @@ import {
   EmbedBuilder,
   ModalBuilder,
   ModalSubmitInteraction,
-  PermissionFlagsBits,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
@@ -17,17 +16,18 @@ import { DashboardTokens } from "./DashboardTokens";
 import { StandingDashboardAuth, LoginNotifier } from "./DashboardAuth";
 import { COLORS } from "../util/embeds";
 import { log } from "../util/logger";
+import { isHomeAdmin } from "../bot/homeGuild";
 
 const dLog = log.child("dashboard:discord");
 
 // The Discord half of the dashboard's auth: mints break-glass links, runs the
 // activation-code modal, issues reverse codes, and PUSHES the login DM (with
-// [Activate session] + [This wasn't me — lock down]) whenever a standing
+// [Activate session] + [This wasn't me, lock down]) whenever a standing
 // login creates a locked session. Reached via buttons on the /billing root
-// panel and via the DM itself — no dedicated slash command by user decision.
+// panel and via the DM itself; no dedicated slash command by user decision.
 //
-// Gating: guild buttons require the Discord Administrator permission (as
-// everywhere). The DM buttons have no memberPermissions — there the gate is
+// Gating: guild buttons require the Discord Administrator permission in the
+// home server (as everywhere). The DM buttons have no memberPermissions: there the gate is
 // dashboard-allowlist membership, which is strictly narrower than "can see
 // this DM" (only the bot DMs it, only to allowlisted admins).
 export class DashboardDiscord implements LoginNotifier {
@@ -88,7 +88,7 @@ export class DashboardDiscord implements LoginNotifier {
       );
       await user.send({ embeds: [embed], components: [row] });
     } catch (e) {
-      // DMs closed / user unreachable — the /billing Activate button remains.
+      // DMs closed / user unreachable: the /billing Activate button remains.
       dLog.warn("login DM failed", {
         "discord.user_id": discordUserId,
         "error.message": e instanceof Error ? e.message : String(e),
@@ -214,7 +214,7 @@ export class DashboardDiscord implements LoginNotifier {
 
     if (id === "dashpanel_lockdown") {
       // Emergency: disable + revoke everything. Always available to the DM'd
-      // account — a hijacked web session can never stop this.
+      // account: a hijacked web session can never stop this.
       await this.settings.updateDashboardEnabled(false);
       const epoch = await this.settings.bumpDashboardEpoch();
       dLog.warn("dashboard LOCKDOWN triggered", { "discord.user_id": interaction.user.id });
@@ -269,9 +269,9 @@ export class DashboardDiscord implements LoginNotifier {
     return true;
   }
 
-  // Guild surface: the Administrator permission bit.
+  // Guild surface: an Administrator of the home server, in it.
   private isGuildAdmin(interaction: ButtonInteraction | ModalSubmitInteraction | ChatInputCommandInteraction): boolean {
-    return !!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+    return isHomeAdmin(interaction);
   }
 
   // Guild Administrator OR (DM context) dashboard-allowlist membership.

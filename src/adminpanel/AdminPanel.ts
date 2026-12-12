@@ -8,6 +8,7 @@ import { AdminActor, AdminHubContext, HubModule } from "./sections/types";
 import { ActionResult, HubView, SaveResult } from "./renderer/contract";
 import { PanelRequestMeta } from "../server/panelMount";
 import { log } from "../util/logger";
+import { homeGuildId, isHomeGuild } from "../bot/homeGuild";
 
 const panelLog = log.child("adminpanel");
 
@@ -16,7 +17,7 @@ const RATE_WINDOW_MS = 60_000;
 
 export type AdminAuditFn = (actor: AdminActor, change: string) => Promise<void>;
 
-// What CallbackServer needs — a thin transport-facing view of this class.
+// What CallbackServer needs: a thin transport-facing view of this class.
 export interface AdminPanelRoute {
   page(
     token: string,
@@ -48,9 +49,15 @@ export class AdminPanel implements AdminPanelRoute {
   // bootstrap route, and a box whose dashboard is misconfigured must still be
   // repairable through the panel that configures it.
   private shared: SharedPanelAuth | null = null;
+  // Whether a Discord user is an Administrator of the home server right now.
+  // A dashboard session carries no server of its own, and one made before the
+  // home-server lock may belong to another server's Administrator, so the
+  // bridge asks Discord on every request instead of trusting the session.
+  private homeAdmin: ((discordUserId: string) => Promise<boolean>) | null = null;
 
-  bindSharedAuth(auth: SharedPanelAuth): void {
+  bindSharedAuth(auth: SharedPanelAuth, homeAdmin: (discordUserId: string) => Promise<boolean>): void {
     this.shared = auth;
+    this.homeAdmin = homeAdmin;
   }
 
   // A dashboard session presented as this panel's own session shape. Only an
@@ -60,10 +67,17 @@ export class AdminPanel implements AdminPanelRoute {
     if (!this.shared) return null;
     const auth = await this.shared.authenticate(cookie).catch(() => null);
     if (!auth || auth.state !== "active" || !auth.actor.isAdmin) return null;
+    if (!this.homeAdmin || !(await this.homeAdmin(auth.actor.id).catch(() => false))) {
+      panelLog.warn("admin panel bridge refused: not an Administrator of the home server", {
+        "discord.user_id": auth.actor.id,
+      });
+      return null;
+    }
     const now = Date.now();
     return {
       discordUserId: auth.actor.id,
-      guildId: auth.actor.guildId ?? "",
+      // Checked above: an Administrator of the home server, whose pickers it reads.
+      guildId: homeGuildId(),
       adminName: auth.actor.name,
       panel: "config",
       epoch: this.settingsStore.adminPanelEpoch(),
@@ -122,7 +136,7 @@ export class AdminPanel implements AdminPanelRoute {
         : merged
           ? await this.sharedSession(cookie)
           : this.sessions.get(cookie, this.settingsStore.adminPanelEpoch());
-      if (!existing) {
+      if (!existing || !isHomeGuild(existing.guildId)) {
         // Two different dead ends need two different instructions: inside the
         // merged surface the way back is the dashboard login, not a Discord
         // link the user would have no reason to mint.
@@ -138,6 +152,13 @@ export class AdminPanel implements AdminPanelRoute {
     }
     const payload = this.tokens.verify(token);
     if (!payload) return { status: 401, message: "This panel link is invalid or expired. Re-run /config or /intercom." };
+    if (!isHomeGuild(payload.gid)) {
+      panelLog.warn("admin panel link from another server refused", {
+        "discord.user_id": payload.sub,
+        "discord.guild_id": payload.gid,
+      });
+      return { status: 401, message: "This panel link is invalid or expired. Re-run /config or /intercom." };
+    }
     if (!this.allow(`page:${payload.sub}`)) return { status: 429, message: "Too many requests." };
     if (!this.sessions.consumeJti(payload.jti)) {
       panelLog.warn("admin panel link replay rejected", { "discord.user_id": payload.sub });
@@ -171,6 +192,13 @@ export class AdminPanel implements AdminPanelRoute {
       (sessionId ? this.sessions.get(sessionId, this.settingsStore.adminPanelEpoch()) : null) ??
       (sessionId ? await this.sharedSession(sessionId) : null);
     if (!session) return { status: 200, json: { state: "expired", error: "expired" } };
+    if (!isHomeGuild(session.guildId)) {
+      panelLog.warn("admin panel session from another server refused", {
+        "discord.user_id": session.discordUserId,
+        "discord.guild_id": session.guildId,
+      });
+      return { status: 200, json: { state: "expired", error: "expired" } };
+    }
     if (!this.allow(`api:${session.discordUserId}`)) return { status: 429, json: { error: "rate limited" } };
     const request = (body ?? {}) as Record<string, unknown>;
     if (typeof request !== "object" || Array.isArray(request)) return { status: 400, json: { error: "bad request" } };

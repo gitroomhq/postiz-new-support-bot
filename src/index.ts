@@ -58,6 +58,7 @@ import { PostizCreditResetStore } from "./postiz/PostizCreditResetStore";
 import { PostizDriftService } from "./postiz/PostizDriftService";
 import { SentryFeedbackClient } from "./sentry/SentryFeedbackClient";
 import { SentryFeedbackStore } from "./sentry/SentryFeedbackStore";
+import { homeGuildId } from "./bot/homeGuild";
 import { SentryFeedbackImporter } from "./sentry/SentryFeedbackImporter";
 import { SlaSweeper } from "./intercom/SlaSweeper";
 import { SlaEnforcer } from "./intercom/SlaEnforcer";
@@ -189,12 +190,19 @@ async function main() {
   const sessionStore = new SessionStore(prisma);
   const settingsStore = new SettingsStore(prisma);
   await settingsStore.load();
+  const guildLockApplied = await settingsStore.applyGuildLockRevocation();
   // DSN + knobs live in BotSettings (the deploy has no editable .env), so
   // Sentry can only come up after settings load. Auto-instrumentation still
   // works because `--require @sentry/node/preload` registered the require
   // hooks before any module loaded. Everything before this logs to stdout.
   initSentry(settingsStore.sentryConfig());
   setAiRecordContent(settingsStore.sentryAiRecordContent());
+  if (guildLockApplied) {
+    bootLog.warn("home server lock applied: every dashboard and admin panel session made before it has ended", {
+      "dashboard.epoch": settingsStore.dashboardEpoch(),
+      "adminpanel.epoch": settingsStore.adminPanelEpoch(),
+    });
+  }
   // Vault comes up between Sentry (whose DSN is deliberately plaintext in the
   // DB, so error reporting never depends on Vault) and Influx (whose token may
   // live in Vault KV). init() is a bounded warm-up: a down Vault delays boot
@@ -746,18 +754,13 @@ async function main() {
     if (!ticket || !tag || !channel?.isThread()) return;
     await statusService.applyStatus(channel, ticket, tag, { actorName });
   });
-  // Thread URLs need the guild id, only known once the client is ready,
-  // so it is resolved lazily per call.
-  intercomSync.setThreadUrlBuilder((threadId) => {
-    const guild = bot.client.guilds.cache.first();
-    return guild ? `https://discord.com/channels/${guild.id}/${threadId}` : null;
-  });
+  intercomSync.setThreadUrlBuilder((threadId) => `https://discord.com/channels/${homeGuildId()}/${threadId}`);
   // Current Discord identity for the Intercom contact refresh (name drift,
   // avatar), resolved lazily per ensure.
   intercomSync.setCustomerInfoResolver(async (userId) => {
     const user = await bot.client.users.fetch(userId).catch(() => null);
     if (!user) return null;
-    const guild = bot.client.guilds.cache.first();
+    const guild = bot.client.guilds.cache.get(homeGuildId());
     const member = guild ? await guild.members.fetch(userId).catch(() => null) : null;
     return {
       displayName: member?.displayName ?? user.displayName ?? user.username,
@@ -941,7 +944,10 @@ async function main() {
   // BILLING dashboard session instead of running a second passcode ceremony.
   // Its own token path stays as the bootstrap route for a box whose dashboard
   // is not yet configured.
-  adminPanel.bindSharedAuth({ authenticate: (cookie) => dashboardAuth.authenticate(cookie) });
+  adminPanel.bindSharedAuth(
+    { authenticate: (cookie) => dashboardAuth.authenticate(cookie) },
+    (discordUserId) => bot.homeAdminById(discordUserId)
+  );
   const dashboardGateway = new DashboardActionGateway(billingActionService, stripeClient, sessionStore);
   const dashboardStores = { session: sessionStore, dispute: disputeStore, block: blockStore, qol: qolStore, moneyOut: moneyOutStore };
   const dashboardMetrics = new HomeMetrics(stripeClient, settingsStore, disputeStore, moneyOutStore);

@@ -602,6 +602,28 @@ export class SettingsStore {
     });
   }
 
+  // ---- Home-server lock, applied once ----
+
+  // Sessions made before the bot was locked to its home server may belong to
+  // another server's Administrator. On the first start of the locked version
+  // the dashboard and admin panel epochs are bumped once, which ends every
+  // such session and link. Conditional on the stamp, so a second process
+  // racing the same start bumps nothing. True when this call applied it.
+  async applyGuildLockRevocation(): Promise<boolean> {
+    const res = await this.prisma.botSettings.updateMany({
+      where: { id: "global", guildLockAppliedAt: null },
+      data: {
+        guildLockAppliedAt: new Date(),
+        dashboardEpoch: { increment: 1 },
+        adminPanelEpoch: { increment: 1 },
+      },
+    });
+    if (res.count === 0) return false;
+    const fresh = await this.prisma.botSettings.findUnique({ where: { id: "global" } });
+    if (fresh) this.settings = fresh;
+    return true;
+  }
+
   // ---- Stripe API key ----
 
   // The account API key (sk_…), local-encrypted or vault-held, with the boot
