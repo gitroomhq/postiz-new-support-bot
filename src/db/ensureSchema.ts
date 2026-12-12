@@ -707,6 +707,8 @@ export const STATEMENTS: string[] = [
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardAdminsJson" JSONB`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardTokenSecret" TEXT`,
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "dashboardEpoch" INTEGER NOT NULL DEFAULT 0`,
+  // Home-server lock: stamped once, when the dashboard and panel epochs were bumped.
+  `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "guildLockAppliedAt" TIMESTAMP(3)`,
   // YubiKey OTP sign-in: Yubico API client id, vault-routed API secret and an
   // optional self-hosted validation-server URL (blank = YubiCloud).
   `ALTER TABLE "bot_settings" ADD COLUMN IF NOT EXISTS "yubicoClientId" TEXT`,

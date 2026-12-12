@@ -85,6 +85,7 @@ export const EXPECTED_COLUMNS: Record<string, string[]> = {
     "resolveOnCloseEnabled", "resolveOnCloseStateId", "resolveOnCloseBackfilledAt", "refundMaxChargeAgeDays",
     "agentRipMigratedAt", "intercomPanelAdminsJson", "billingActionLevelsJson", "panelTokenSecret",
     "panelTokenEpoch", "adminPanelEpoch", "dashboardEnabled", "dashboardAdminsJson", "dashboardTokenSecret", "dashboardEpoch",
+    "guildLockAppliedAt",
     "supportDashEnabled", "supportDashEpoch", "supportDashApproval",
     "queueEnabled", "queueOauthClientId", "queueOauthClientSecret", "queueEpoch", "queueFinCountsAsReply",
     "queueNotesCountAsReply", "queueExclusionsJson",
