@@ -122,6 +122,7 @@ import {
 import { reconfigureInflux, pingInflux, influxActive } from "../metrics/InfluxWriter";
 import { VaultService, VAULT_INTEGRATIONS, type VaultTestReport } from "../vault/VaultService";
 import { envPin, type EnvPinnedField } from "../config/env";
+import { EndpointCredentialPinnedError } from "../config/endpointCredential";
 import type { TemporalOpsBinding, TemporalProducers } from "../temporal/producers";
 import { describeSaResult } from "../temporal/searchAttributes";
 import { SINGLETONS } from "../temporal/types";
@@ -4507,17 +4508,31 @@ export class DiscordBot {
         });
         return;
       }
-      await s.updateVault({
-        vaultAddr: addr || null,
-        // Blank token = leave the stored (encrypted) one unchanged.
-        ...(token ? { vaultToken: token } : {}),
-      });
+      let tokenCleared = false;
+      try {
+        ({ tokenCleared } = await s.updateVault({
+          vaultAddr: addr || null,
+          // Blank token = leave the stored (encrypted) one unchanged, unless
+          // the address changed: then the store drops it.
+          ...(token ? { vaultToken: token } : {}),
+        }));
+      } catch (e) {
+        if (!(e instanceof EndpointCredentialPinnedError)) throw e;
+        await interaction.reply({ embeds: [makeEmbed(e.message, COLORS.danger)], flags: 64 });
+        return;
+      }
       await this.vault.service.reconfigure();
       // The Influx token may be vault-held; a now-working connection revives it.
       await reconfigureInflux(s.influxConfig());
       // Deliberately no token value in the audit line.
-      this.auditConfig(interaction, `Vault connection updated (addr ${addr || "N/A"}${token ? ", token set" : ""})`);
-      await replyWithState("Vault connection saved", token ? ["vaultAddr", "vaultToken"] : ["vaultAddr"]);
+      this.auditConfig(
+        interaction,
+        `Vault connection updated (addr ${addr || "N/A"}${token ? ", token set" : tokenCleared ? ", stored token cleared" : ""})`
+      );
+      await replyWithState(
+        tokenCleared ? "Vault address saved and the stored token cleared: enter the token for the new address" : "Vault connection saved",
+        token ? ["vaultAddr", "vaultToken"] : ["vaultAddr"]
+      );
       return;
     }
 
@@ -6496,14 +6511,21 @@ export class DiscordBot {
       // write-only key below where blank means "keep".
       update.postizBaseUrl = !baseUrlInput || clears(baseUrlInput) ? null : baseUrlInput;
       if (keyInput) update.postizApiKey = clears(keyInput) ? null : keyInput;
-      await this.settingsStore.updatePostiz(update);
+      let keyCleared = false;
+      try {
+        ({ keyCleared } = await this.settingsStore.updatePostiz(update));
+      } catch (e) {
+        if (!(e instanceof EndpointCredentialPinnedError)) throw e;
+        await interaction.reply({ embeds: [makeEmbed(e.message, COLORS.danger)], flags: 64 });
+        return;
+      }
       this.postizClient?.clearCache();
 
       // Deliberately no key value in the audit line.
       this.auditConfig(
         interaction,
         `Postiz lookup updated (base URL ${update.postizBaseUrl ?? "cleared"}, API key ${
-          keyInput ? (clears(keyInput) ? "cleared" : "set") : "unchanged"
+          keyInput ? (clears(keyInput) ? "cleared" : "set") : keyCleared ? "cleared with the base URL" : "unchanged"
         })`
       );
 
@@ -6514,8 +6536,10 @@ export class DiscordBot {
       await interaction.reply({
         embeds: [
           makeEmbed(
-            `Postiz lookup settings saved.${note} Use Test Connection to check the key before enabling.`,
-            COLORS.success
+            keyCleared
+              ? "Postiz base URL saved and the stored API key cleared: enter the key for the new URL."
+              : `Postiz lookup settings saved.${note} Use Test Connection to check the key before enabling.`,
+            keyCleared ? COLORS.warn : COLORS.success
           ),
         ],
         flags: 64,
