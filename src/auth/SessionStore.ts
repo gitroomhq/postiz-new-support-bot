@@ -180,6 +180,17 @@ export class SessionStore {
     });
   }
 
+  // Read without consuming: the callback page shows whose Discord account the
+  // state links to before anything is exchanged.
+  async peekPendingAuth(state: string): Promise<{ discordUserId: string } | null> {
+    const pending = await this.prisma.pendingAuth.findUnique({
+      where: { state },
+      select: { discordUserId: true, createdAt: true },
+    });
+    if (!pending || Date.now() - pending.createdAt.getTime() > SessionStore.PENDING_AUTH_TTL_MS) return null;
+    return { discordUserId: pending.discordUserId };
+  }
+
   async consumePendingAuth(state: string) {
     // Atomic single-use: delete on the @unique state either returns the row
     // (this caller consumed it) or throws P2025 (a concurrent callback already
