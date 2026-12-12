@@ -1,5 +1,4 @@
 import {
-  PermissionFlagsBits,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type ModalSubmitInteraction,
@@ -47,6 +46,7 @@ import type { EvidencePackBuilder } from "./billing/evidence/EvidencePackBuilder
 import type { AutoResolveStore } from "./billing/AutoResolveStore";
 import type { BillingQolStore } from "./billing/BillingQolStore";
 import type { CachedRatioEngine } from "./billing/disputeRatio";
+import { isHomeAdmin } from "./homeGuild";
 
 // Dispute-console + QoL dependencies handed through to the hubs.
 export interface BillingAdminExtras {
@@ -67,7 +67,7 @@ export interface BillingAdminExtras {
 
 type Handler<I> = (interaction: I) => Promise<void>;
 
-// Exact ids win; otherwise the longest matching registered prefix wins — this
+// Exact ids win; otherwise the longest matching registered prefix wins; this
 // reproduces the specificity of the old hand-ordered if/else-if chains.
 class RouteTable<I> {
   private exact = new Map<string, Handler<I>>();
@@ -291,7 +291,7 @@ export class BillingAdmin {
   // /config → Billing → "Plan Allowlist": renders the plan-settings panel that
   // used to live in the /billing Subscriptions hub. All its billadmin_ routes
   // (recount, allowlist select) keep working; only the entry point moved.
-  // Admin gating is /config's — this is not reachable via billadmin_ ids.
+  // Admin gating is /config's; this is not reachable via billadmin_ ids.
   async openPlanSettings(interaction: ButtonInteraction): Promise<void> {
     await this.subs.openPlanSettings(interaction);
   }
@@ -405,8 +405,9 @@ export class BillingAdmin {
   }
 
   private async requireAdmin(interaction: AdminGateInteraction): Promise<boolean> {
-    // memberPermissions is null in DMs, so DM use is implicitly rejected too.
-    if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true;
+    // An Administrator of the home server, in it: another server's
+    // Administrators and DMs are refused.
+    if (isHomeAdmin(interaction)) return true;
     await interaction
       .reply({ embeds: [makeEmbed("Administrator permission required.", COLORS.danger)], flags: 64 })
       .catch(() => undefined);

@@ -1,4 +1,5 @@
 import { log } from "../util/logger";
+import { homeGuildId } from "../bot/homeGuild";
 
 export interface BotConfig {
   discord: {
@@ -54,6 +55,9 @@ export function loadConfig(): BotConfig {
     }
     return value;
   };
+
+  // The home server: a malformed DISCORD_GUILD_ID stops the start here.
+  homeGuildId();
 
   return {
     discord: {
