@@ -26,6 +26,24 @@ export const PANEL_SECURITY_HEADERS = {
   "Strict-Transport-Security": "max-age=31536000",
 } as const;
 
+// CSRF belts on top of the SameSite cookie. (1) Custom header: cross-site
+// forms can't send one without a CORS preflight, which nothing here answers.
+// (2) Sec-Fetch-Site, when the browser provides it, must be same-origin.
+// (3) An Origin header, when present, must match the request host.
+export function sameOriginApiRequest(req: express.Request): boolean {
+  const secFetchSite = req.header("sec-fetch-site");
+  const origin = req.header("origin");
+  let originHostOk = true;
+  if (origin) {
+    try {
+      originHostOk = new URL(origin).host === req.headers.host;
+    } catch {
+      originHostOk = false;
+    }
+  }
+  return req.header("x-panel-request") === "1" && (!secFetchSite || secFetchSite === "same-origin") && originHostOk;
+}
+
 // What a mounted panel implements. page() may ignore the cookie/meta arguments
 // (the two legacy panels do); the dashboard uses them to resume a standing
 // session without burning a link token and to stamp login context (ip/ua).
@@ -132,26 +150,11 @@ export function mountPanel(app: Express, allowIp: (ip: string | undefined) => bo
       res.status(429).set("Cache-Control", "no-store").json({ error: "rate limited" });
       return;
     }
-    // CSRF belts on top of the SameSite cookie. (1) Custom header: cross-site
-    // forms can't send one without a CORS preflight, which nothing here
-    // answers. (2) Sec-Fetch-Site, when the browser provides it, must be
-    // same-origin. (3) An Origin header, when present, must match the request
-    // host.
-    const secFetchSite = req.header("sec-fetch-site");
-    const origin = req.header("origin");
-    let originHostOk = true;
-    if (origin) {
-      try {
-        originHostOk = new URL(origin).host === req.headers.host;
-      } catch {
-        originHostOk = false;
-      }
-    }
-    if (req.header("x-panel-request") !== "1" || (secFetchSite && secFetchSite !== "same-origin") || !originHostOk) {
+    if (!sameOriginApiRequest(req)) {
       httpLog.warn(`${spec.logLabel} api cross-origin rejected`, {
         "panel.endpoint": String(req.params.endpoint),
-        "http.sec_fetch_site": secFetchSite ?? "",
-        "http.origin": origin ?? "",
+        "http.sec_fetch_site": req.header("sec-fetch-site") ?? "",
+        "http.origin": req.header("origin") ?? "",
       });
       metricCount(spec.metricName, 1, { where: "csrf" });
       res.status(403).set({ "Cache-Control": "no-store", ...PANEL_SECURITY_HEADERS }).json({ error: "forbidden" });
