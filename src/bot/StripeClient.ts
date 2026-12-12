@@ -167,6 +167,8 @@ export class StripeClient {
   // buys. Both are invisible on the charge itself, which is why the
   // self-service flow could not previously tell an annual payment from a
   // monthly one, or a trial from a paying customer.
+  // hasDiscount: any current discount on the subscription, one of its items or
+  // its customer, from a coupon or a promotion code.
   async getSubscriptionBillingContext(
     subscriptionId: string
   ): Promise<{
@@ -175,8 +177,14 @@ export class StripeClient {
     interval: string | null;
     intervalCount: number;
     monthsPerPeriod: number | null;
+    hasDiscount: boolean;
   } | null> {
-    const sub = await this.stripe.subscriptions.retrieve(subscriptionId);
+    const sub = await this.stripe.subscriptions.retrieve(subscriptionId, { expand: ["customer"] });
+    const customer = typeof sub.customer === "string" ? null : sub.customer;
+    const hasDiscount =
+      sub.discounts.length > 0 ||
+      sub.items.data.some((item) => item.discounts.length > 0) ||
+      !!(customer && !customer.deleted && customer.discount);
     const price = sub.items.data[0]?.price;
     const recurring = price?.recurring ?? null;
     const interval = recurring?.interval ?? null;
@@ -197,7 +205,56 @@ export class StripeClient {
       interval,
       intervalCount,
       monthsPerPeriod,
+      hasDiscount,
     };
+  }
+
+  // The self-service retention coupon (STRIPE_DISCOUNT_COUPON_ID), or null
+  // when none is configured.
+  retentionCouponId(): string | null {
+    return this.config.stripe.discountCouponId?.trim() || null;
+  }
+
+  // Has this customer ever had this coupon? The customer's own discount, every
+  // subscription's current discounts (a coupon applied to the next cycle is on
+  // no invoice yet) and the discounts on every invoice. Callers treat
+  // truncated as "could not verify".
+  async customerHasHadCoupon(
+    customerId: string,
+    couponId: string,
+    maxPages = 3
+  ): Promise<{ had: boolean; truncated: boolean }> {
+    const isCoupon = (d: string | Stripe.Discount | Stripe.DeletedDiscount | null | undefined): boolean => {
+      if (!d || typeof d === "string") return false;
+      const c = d.source?.coupon;
+      return (typeof c === "string" ? c : c?.id) === couponId;
+    };
+
+    const customer = await this.stripe.customers.retrieve(customerId);
+    if (!customer.deleted && isCoupon(customer.discount)) return { had: true, truncated: false };
+
+    const subs = await this.stripe.subscriptions.list({
+      customer: customerId,
+      status: "all",
+      limit: 100,
+      expand: ["data.discounts"],
+    });
+    if (subs.data.some((sub) => sub.discounts.some(isCoupon))) return { had: true, truncated: false };
+    if (subs.has_more) return { had: false, truncated: true };
+
+    let startingAfter: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const res = await this.stripe.invoices.list({
+        customer: customerId,
+        limit: 100,
+        expand: ["data.discounts"],
+        ...(startingAfter ? { starting_after: startingAfter } : {}),
+      });
+      if (res.data.some((inv) => inv.discounts.some(isCoupon))) return { had: true, truncated: false };
+      if (!res.has_more || res.data.length === 0) return { had: false, truncated: false };
+      startingAfter = res.data[res.data.length - 1].id;
+    }
+    return { had: false, truncated: true };
   }
 
   async applyDiscountCoupon(subscriptionId: string, couponId: string, idempotencyKey?: string): Promise<void> {
@@ -258,6 +315,7 @@ export class StripeClient {
   // charge-age and blocklist/history identity checks).
   async getChargeAmount(chargeId: string): Promise<{
     amount: number;
+    amountRefunded: number;
     currency: string;
     refunded: boolean;
     created: Date;
@@ -266,6 +324,7 @@ export class StripeClient {
     const charge = await this.stripe.charges.retrieve(chargeId);
     return {
       amount: charge.amount,
+      amountRefunded: charge.amount_refunded,
       currency: charge.currency,
       refunded: charge.refunded,
       created: new Date(charge.created * 1000),

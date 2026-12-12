@@ -1601,8 +1601,9 @@ export class DiscordBot {
 
   // Old messages permanently carry components of retired agent features:
   // answer them with a notice instead of Discord's generic "interaction
-  // failed". (csat: and create_issue: stay live: legacy customer surfaces.)
+  // failed". (csat: stays live: a legacy customer surface.)
   private static readonly DEAD_BUTTON_PREFIXES = [
+    "create_issue:", // auto-answer "create a GitHub issue"
     "feedback_yes:", // auto-answer "did this help?"
     "feedback_no:",
     "ai_draft_", // /ai draft post/discard
@@ -1682,8 +1683,21 @@ export class DiscordBot {
       return;
     }
 
-    if (interaction.customId.startsWith("create_issue:")) {
-      await this.handleCreateIssue(interaction);
+    // /charge approve confirm prompt: only the staff member who ran it, and
+    // their staff role is checked again at the click.
+    if (interaction.customId.startsWith("charge_appr_ok:") || interaction.customId.startsWith("charge_appr_no:")) {
+      if (interaction.user.id !== interaction.customId.split(":")[1]) {
+        await interaction.reply({ embeds: [makeEmbed("Only the staff member who ran /charge approve can use this.", COLORS.danger)], flags: 64 });
+        return;
+      }
+      const member = await this.requireSupportOrAdmin(interaction);
+      if (!member) return;
+      const billing = this.getBillingCategory();
+      if (interaction.customId.startsWith("charge_appr_ok:")) {
+        await billing.confirmBlockedCharge(interaction, member);
+      } else {
+        await billing.cancelBlockedChargeApproval(interaction);
+      }
       return;
     }
 
@@ -2124,113 +2138,6 @@ export class DiscordBot {
       postizUserId: session.postizUserId,
       stripeCustomerId: session.stripeCustomerId,
     });
-  }
-
-  private async handleCreateIssue(interaction: ButtonInteraction): Promise<void> {
-    const parts = interaction.customId.split(":");
-    const allowedUserId = parts[1];
-    const issueLabel = parts[2] || "feature-request";
-
-    if (interaction.user.id !== allowedUserId) {
-      await interaction.reply({ embeds: [makeEmbed("Only the original requester can create this issue.", COLORS.danger)], flags: 64 });
-      return;
-    }
-
-    await interaction.deferReply();
-
-    try {
-      const thread = interaction.channel;
-      if (!thread || !thread.isThread()) {
-        await interaction.editReply({ embeds: [makeEmbed("Could not find the thread.", COLORS.danger)] });
-        return;
-      }
-
-      // Prefer the DB-stored verbatim question (nothing else from the thread,
-      // so no incidental customer PII lands in the public repo). The AI answer
-      // comes from the legacy embed scan; this button only exists on old
-      // auto-answer messages (the auto-answer itself was retired).
-      const ticket = await this.ticketStore.getByThreadId(thread.id).catch(() => null);
-      let userQuestion = ticket?.question ?? "";
-      let aiAnswer = "";
-      if (!userQuestion || !aiAnswer) {
-        const messages = await thread.messages.fetch({ limit: 10 });
-        const ordered = [...messages.values()].reverse();
-        if (!userQuestion) {
-          const q = ordered.find((m) => m.embeds.length > 0 && m.embeds[0].title === "Your question");
-          userQuestion = q?.embeds[0].description || "Issue from Discord";
-        }
-        if (!aiAnswer) {
-          aiAnswer = ordered
-            .filter((m) => m.embeds.length > 0 && m.embeds[0].title !== "Your question")
-            .map((m) => m.embeds[0].description)
-            .filter(Boolean)
-            .join("\n\n");
-        }
-      }
-
-      const isBug = issueLabel === "bug";
-      const heading = isBug ? "Bug Report" : "Feature Request";
-      const titlePrefix = isBug ? "Bug:" : "Feature request:";
-
-      const issueBody = [
-        `## ${heading}`,
-        ``,
-        `**User report:** ${userQuestion}`,
-        ``,
-        `## AI answer`,
-        ``,
-        aiAnswer || "No AI answer was recorded.",
-        ``,
-        `---`,
-        `*Created from Discord support bot by <@${interaction.user.id}>*`,
-      ].join("\n");
-
-      const issueUrl = await this.githubClient.createIssue(
-        `${titlePrefix} ${userQuestion.slice(0, 100)}`,
-        issueBody,
-        [issueLabel],
-        this.settingsStore.githubRepo()
-      );
-
-      log.child("github").info("github.issue.created", {
-        "ticket.thread_id": interaction.channel?.isThread() ? interaction.channelId : "",
-        "issue.label": issueLabel,
-        "issue.url": issueUrl,
-      });
-      void this.audit.log({
-        title: "🐙 GitHub issue created",
-        actor: interaction.user.displayName,
-        actorIconUrl: interaction.user.displayAvatarURL(),
-        threadId: interaction.channel?.isThread() ? interaction.channelId : undefined,
-        fields: [
-          { name: "Issue", value: issueUrl, inline: true },
-          { name: "Type", value: issueLabel, inline: true },
-        ],
-      });
-
-      // Disable the button after use
-      const disabledButton = new ButtonBuilder()
-        .setCustomId(interaction.customId)
-        .setLabel("Issue Created")
-        .setEmoji("✅")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(true);
-      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(disabledButton);
-      await interaction.message.edit({ components: [row] });
-
-      const embed = new EmbedBuilder()
-        .setTitle("GitHub Issue Created")
-        .setDescription(`Your ${isBug ? "bug report" : "feature request"} has been submitted!\n\n[View Issue](${issueUrl})`)
-        .setColor(0x57f287);
-
-      await interaction.editReply({ embeds: [embed] });
-    } catch (error) {
-      log.child("github").error("issue creation failed", error, {
-        "ticket.thread_id": interaction.channel?.isThread() ? interaction.channelId : "",
-        "issue.label": issueLabel,
-      });
-      await interaction.editReply({ embeds: [makeEmbed("Failed to create the GitHub issue. Please try again later.", COLORS.danger)] });
-    }
   }
 
   // ---- CSAT (1-5 star rating on ticket close, usually via DM) ----

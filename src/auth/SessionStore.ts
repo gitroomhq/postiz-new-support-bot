@@ -224,7 +224,7 @@ export class SessionStore {
   // is the lock: whichever concurrent confirm inserts first wins, the loser gets false.
   // Claim BEFORE calling Stripe; release on Stripe failure so the user can retry.
   // Dispute actions claim synthetic ids ("dispute-<action>-<dp_id>") through the
-  // same column — the velocity counters filter on action, so they never collide.
+  // same column; the velocity counters filter on action, so they never collide.
   async claimBillingAction(
     discordUserId: string,
     chargeId: string,
@@ -254,6 +254,43 @@ export class SessionStore {
     }
   }
 
+  // Per-customer lock around one self-service refund or retention discount.
+  // The charge claim only stops two actions on the SAME charge; this stops two
+  // confirms for different charges of one customer from both passing the
+  // first-refund or once-per-customer discount check. Same unique index as the
+  // charge claim, synthetic key. A row left by a crash is taken over once it is
+  // older than the TTL, so the customer is never locked out for good.
+  static readonly SELF_SERVICE_CLAIM_TTL_MS = 10 * 60 * 1000;
+
+  private static selfServiceClaimKey(stripeCustomerId: string): string {
+    return `selfservice-${stripeCustomerId}`;
+  }
+
+  async claimSelfServiceAction(stripeCustomerId: string, discordUserId: string): Promise<boolean> {
+    const key = SessionStore.selfServiceClaimKey(stripeCustomerId);
+    const create = async (): Promise<boolean> => {
+      try {
+        await this.prisma.billingAction.create({
+          data: { discordUserId, stripeInvoiceId: key, action: "selfservice_claim" },
+        });
+        return true;
+      } catch (error) {
+        if ((error as { code?: string }).code === "P2002") return false;
+        throw error;
+      }
+    };
+    if (await create()) return true;
+    const stale = new Date(Date.now() - SessionStore.SELF_SERVICE_CLAIM_TTL_MS);
+    const { count } = await this.prisma.billingAction.deleteMany({
+      where: { stripeInvoiceId: key, createdAt: { lt: stale } },
+    });
+    return count > 0 ? create() : false;
+  }
+
+  async releaseSelfServiceAction(stripeCustomerId: string): Promise<void> {
+    await this.releaseBillingAction(SessionStore.selfServiceClaimKey(stripeCustomerId));
+  }
+
   async releaseBillingAction(chargeId: string): Promise<void> {
     await this.prisma.billingAction.deleteMany({ where: { stripeInvoiceId: chargeId } });
   }
@@ -277,8 +314,8 @@ export class SessionStore {
   }
 
   // First-refund-only guardrail: has this Discord user EVER completed a refund
-  // through the bot (no time window)? "admin_refund" is included — unlike the
-  // velocity counters — because a staff-issued refund still means the person
+  // through the bot (no time window)? "admin_refund" is included (unlike the
+  // velocity counters) because a staff-issued refund still means the person
   // already got money back. Rows are released on Stripe failure, so only
   // completed refunds count; dispute_* synthetic claims stay excluded.
   // NOTE: ChargesHub claims admin_refund under the acting STAFF member's id,
@@ -289,6 +326,14 @@ export class SessionStore {
       where: { discordUserId, action: { in: ["refund", "admin_refund"] } },
     });
     return count > 0;
+  }
+
+  // Once-per-customer retention discount: has this Discord user ever taken it
+  // through the bot? Rows are released when Stripe refused, so only applied
+  // discounts count. The Stripe-side history is checked as well
+  // (StripeClient.customerHasHadCoupon).
+  async hasEverTakenDiscount(discordUserId: string): Promise<boolean> {
+    return (await this.prisma.billingAction.count({ where: { discordUserId, action: "discount" } })) > 0;
   }
 
   // ---- Blocked-charge manual reviews (staff /charge approve|deny) ----
@@ -345,12 +390,6 @@ export class SessionStore {
       where: { discordUserId, createdAt: { gte: since }, action: { in: ["refund", "discount", "admin_refund"] } },
       orderBy: { createdAt: "desc" },
     });
-  }
-
-  // Any-status lookup: guards the message-based recovery of pre-feature blocks
-  // from resurrecting an already-resolved review.
-  async hasChargeReview(threadId: string): Promise<boolean> {
-    return (await this.prisma.pendingChargeReview.findUnique({ where: { threadId } })) !== null;
   }
 
   async resolvePendingChargeReview(
