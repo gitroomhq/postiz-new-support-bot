@@ -1030,8 +1030,7 @@ async function main() {
     sentryFeedbackClient,
     intercomClient,
     sentryFeedbackStore,
-    settingsStore,
-    postizOrgLinks
+    settingsStore
   );
   sentryFeedbackImporter.setAssignmentService(assignmentService);
 

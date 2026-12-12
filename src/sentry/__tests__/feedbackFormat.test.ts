@@ -1,18 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildConversationBody, buildMetadataNote, buildTicketAttributes, parseSentryLinkHeader, parseImportFloor } from "../feedbackFormat";
+import {
+  buildConversationBody,
+  buildMetadataNote,
+  buildTicketAttributes,
+  parseSentryLinkHeader,
+  parseImportFloor,
+  UNVERIFIED_SENDER_LINE,
+} from "../feedbackFormat";
 
 test("buildConversationBody escapes HTML and keeps structure", () => {
   const body = buildConversationBody('Hello <script>alert("x")</script> & friends\n\nSecond para\nwith break');
   assert.equal(
     body,
-    '<p>Hello &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; friends</p><p>Second para<br>with break</p>'
+    UNVERIFIED_SENDER_LINE +
+      '<p>Hello &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; friends</p><p>Second para<br>with break</p>'
   );
 });
 
 test("buildConversationBody handles empty and whitespace-only messages", () => {
-  assert.equal(buildConversationBody(""), "<p>(empty feedback message)</p>");
-  assert.equal(buildConversationBody("  \n\n  "), "<p>(empty feedback message)</p>");
+  assert.equal(buildConversationBody(""), `${UNVERIFIED_SENDER_LINE}<p>(empty feedback message)</p>`);
+  assert.equal(buildConversationBody("  \n\n  "), `${UNVERIFIED_SENDER_LINE}<p>(empty feedback message)</p>`);
 });
 
 test("buildConversationBody truncates pathological messages with a marker", () => {
@@ -37,7 +45,21 @@ test("buildMetadataNote is minimal: short id header + escaped links only", () =>
   assert.ok(!note.includes("emailed to the submitter"));
 
   const bare = buildMetadataNote({ pageUrl: null, shortId: null, permalink: null });
-  assert.equal(bare, "<p><b>Sentry feedback</b></p>");
+  assert.ok(bare.startsWith("<p><b>Sentry feedback</b></p><p><b>Sender not verified.</b>"));
+  assert.ok(!bare.includes("Claimed"));
+});
+
+test("buildMetadataNote: the sender is unverified, ids are claims, a Stripe id is left out", () => {
+  const note = buildMetadataNote({
+    pageUrl: null,
+    shortId: "POSTIZ-1X",
+    permalink: null,
+    identity: { userId: "usr_1", orgId: "org_<1>", stripeCustomerId: "cus_forged" },
+  });
+  assert.ok(note.includes("<b>Sender not verified.</b>"));
+  assert.ok(note.includes("<p>Claimed by the form:<br>Postiz user: usr_1<br>Organization: org_&lt;1&gt;</p>"));
+  assert.ok(!note.includes("cus_forged"));
+  assert.ok(!note.includes("Stripe"));
 });
 
 test("buildTicketAttributes: plain Feedback title, capped description with fallback", () => {
