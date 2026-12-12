@@ -41,6 +41,10 @@ function category(opts: { billing?: Billing | null; throws?: boolean } = {}) {
     async customerHasAnyRefund() {
       return { hasRefund: false, truncated: false };
     },
+    retentionCouponId: () => "retain50",
+    async customerHasHadCoupon() {
+      return { had: false, truncated: false };
+    },
   } as unknown as StripeClient;
 
   const sessionStore = {
@@ -54,6 +58,9 @@ function category(opts: { billing?: Billing | null; throws?: boolean } = {}) {
       return 0;
     },
     async hasEverBeenRefunded() {
+      return false;
+    },
+    async hasEverTakenDiscount() {
       return false;
     },
   } as unknown as SessionStore;
@@ -85,8 +92,9 @@ function category(opts: { billing?: Billing | null; throws?: boolean } = {}) {
         checkRefundGuardrails(i: unknown, c: unknown, id: string, sub: string): Promise<string | null>;
       }).checkRefundGuardrails(interaction, charge, "ch_1", subscriptionId),
     discount: (subscriptionId: string) =>
-      (cat as unknown as { checkDiscountEligibility(sub: string): Promise<string | null> }).checkDiscountEligibility(
-        subscriptionId
+      (cat as unknown as { checkDiscountEligibility(sub: string, user: string): Promise<string | null> }).checkDiscountEligibility(
+        subscriptionId,
+        "d1"
       ),
   };
 }

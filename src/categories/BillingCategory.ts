@@ -74,7 +74,7 @@ export class BillingCategory extends BaseCategory {
     return this.refundCore.executeRefundCore(input);
   }
 
-  // Staff role for the blocked-charge review ping — the ONE surviving Discord
+  // Staff role for the blocked-charge review ping: the ONE surviving Discord
   // staff ping: refund tickets are Discord-only until the customer types
   // (flipRefundTicket), and the mention is also what pulls staff into the
   // private thread so /charge works.
@@ -184,7 +184,7 @@ export class BillingCategory extends BaseCategory {
       }
 
       // Create a private thread for this refund conversation. Truncation
-      // (100-char thread-name cap) may only eat into the display name — the
+      // (100-char thread-name cap) may only eat into the display name; the
       // trailing suffix stays intact, mirroring BaseCategory's ticket titles.
       const refundSuffix = " — Refund Request";
       const thread = await threadsChannel.threads.create({
@@ -196,9 +196,9 @@ export class BillingCategory extends BaseCategory {
       await thread.members.add(interaction.user.id);
       // intercomExempt: refund threads start Discord-only (self-service +
       // /charge) and flip to mirrored when the customer sends a typed message
-      // — the exact question string doubles as the legacy-ticket match in
+      // (the exact question string doubles as the legacy-ticket match in
       // ensureSchema's backfill AND the flip trigger predicate, so keep them
-      // in sync.
+      // in sync).
       await ctx.onTicketCreated(thread, interaction.user.id, interaction.user.displayName, "Refund request", {
         intercomExempt: true,
       });
@@ -217,7 +217,7 @@ export class BillingCategory extends BaseCategory {
       // The retention offer is only shown to customers it actually applies to
       // (see checkDiscountEligibility). Everyone else goes straight to the
       // refund path, where the guardrails decide self-service versus a human.
-      const discountBlocked = await this.checkDiscountEligibility(invoice.subscriptionId);
+      const discountBlocked = await this.checkDiscountEligibility(invoice.subscriptionId, interaction.user.id);
 
       const invoiceEmbed = new EmbedBuilder()
         .setTitle("Subscription Charge Found")
@@ -300,76 +300,93 @@ export class BillingCategory extends BaseCategory {
       return;
     }
 
-    const ineligible = await this.checkDiscountEligibility(subscriptionId);
-    if (ineligible) {
-      billingLog.warn("billing.discount.refused", {
-        "stripe.subscription_id": subscriptionId,
-        "discount.reason": ineligible,
-        "discord.user_id": interaction.user.id,
-      });
-      await this.disableButtons(interaction);
+    // Once per customer: the eligibility check (which reads the discount
+    // history) and the apply run under the per-customer claim, so two offers
+    // accepted at once cannot both pass it.
+    if (!(await this.sessionStore.claimSelfServiceAction(invokerCustomerId, interaction.user.id))) {
       await interaction.editReply({
-        embeds: [
-          makeEmbed(
-            "This offer isn't available on your current subscription. A support agent will take a look at your request.",
-            COLORS.warn
-          ),
-        ],
+        embeds: [makeEmbed("Another request for your account is being processed. Please try again in a few minutes.", COLORS.warn)],
       });
       return;
     }
-
-    // Claim the charge BEFORE calling Stripe — the unique index on the billing-action row
-    // is the lock, so a second confirm (even from a parallel refund thread) loses here.
-    if (!(await this.sessionStore.claimBillingAction(interaction.user.id, chargeId, "discount"))) {
-      await this.disableButtons(interaction);
-      await interaction.editReply({
-        embeds: [makeEmbed("This charge has already been processed for a refund or discount.", COLORS.warn)],
-      });
-      return;
-    }
-
     try {
-      await this.stripeClient.applyDiscountCoupon(subscriptionId, `discount-${chargeId}`);
-    } catch (error) {
-      billingLog.error("discount apply failed", error, {
+      const ineligible = await this.checkDiscountEligibility(subscriptionId, interaction.user.id);
+      if (ineligible) {
+        billingLog.warn("billing.discount.refused", {
+          "stripe.subscription_id": subscriptionId,
+          "discount.reason": ineligible,
+          "discord.user_id": interaction.user.id,
+        });
+        await this.disableButtons(interaction);
+        await interaction.editReply({
+          embeds: [
+            makeEmbed(
+              "This offer isn't available on your current subscription. A support agent will take a look at your request.",
+              COLORS.warn
+            ),
+          ],
+        });
+        return;
+      }
+
+      // Claim the charge BEFORE calling Stripe: the unique index on the billing-action row
+      // is the lock, so a second confirm (even from a parallel refund thread) loses here.
+      if (!(await this.sessionStore.claimBillingAction(interaction.user.id, chargeId, "discount"))) {
+        await this.disableButtons(interaction);
+        await interaction.editReply({
+          embeds: [makeEmbed("This charge has already been processed for a refund or discount.", COLORS.warn)],
+        });
+        return;
+      }
+
+      try {
+        const couponId = this.stripeClient.retentionCouponId();
+        if (!couponId) throw new Error("no retention coupon is configured");
+        await this.stripeClient.applyDiscountCoupon(subscriptionId, couponId, `discount-${chargeId}`);
+      } catch (error) {
+        billingLog.error("discount apply failed", error, {
+          "stripe.charge_id": chargeId,
+          "stripe.subscription_id": subscriptionId,
+        });
+        // Release the lock so the customer can retry; the idempotency key makes a
+        // succeeded-at-Stripe retry safe.
+        await this.sessionStore.releaseBillingAction(chargeId).catch(() => {});
+        await interaction.editReply({
+          embeds: [makeEmbed("Failed to apply the discount. Please contact support directly.", COLORS.danger)],
+        });
+        return;
+      }
+
+      billingLog.info("billing.discount.applied", {
         "stripe.charge_id": chargeId,
         "stripe.subscription_id": subscriptionId,
+        "discord.user_id": interaction.user.id,
       });
-      // Release the lock so the customer can retry; the idempotency key makes a
-      // succeeded-at-Stripe retry safe.
-      await this.sessionStore.releaseBillingAction(chargeId).catch(() => {});
-      await interaction.editReply({
-        embeds: [makeEmbed("Failed to apply the discount. Please contact support directly.", COLORS.danger)],
+      exportBillingEvent({ event: "discount", chargeId, threadId: interaction.channel?.isThread() ? interaction.channelId : null });
+
+      await this.disableButtons(interaction);
+
+      const embed = new EmbedBuilder()
+        .setTitle("Discount Applied!")
+        .setDescription("A **50% discount** has been applied to your next billing cycle. Thank you for staying with us!")
+        .setColor(0x57f287);
+
+      await interaction.editReply({ embeds: [embed] });
+
+      await this.notifyBillingAudit(interaction, {
+        action: "Discount",
+        outcome: "50% discount applied to the next billing cycle",
+        amountText: "50% off next cycle",
+        chargeId,
+        customerId: interaction.user.id,
       });
-      return;
+
+      await this.closeTicketThread(interaction);
+    } finally {
+      await this.sessionStore.releaseSelfServiceAction(invokerCustomerId).catch((e) =>
+        billingLog.error("self-service claim release failed", e, { "stripe.charge_id": chargeId })
+      );
     }
-
-    billingLog.info("billing.discount.applied", {
-      "stripe.charge_id": chargeId,
-      "stripe.subscription_id": subscriptionId,
-      "discord.user_id": interaction.user.id,
-    });
-    exportBillingEvent({ event: "discount", chargeId, threadId: interaction.channel?.isThread() ? interaction.channelId : null });
-
-    await this.disableButtons(interaction);
-
-    const embed = new EmbedBuilder()
-      .setTitle("Discount Applied!")
-      .setDescription("A **50% discount** has been applied to your next billing cycle. Thank you for staying with us!")
-      .setColor(0x57f287);
-
-    await interaction.editReply({ embeds: [embed] });
-
-    await this.notifyBillingAudit(interaction, {
-      action: "Discount",
-      outcome: "50% discount applied to the next billing cycle",
-      amountText: "50% off next cycle",
-      chargeId,
-      customerId: interaction.user.id,
-    });
-
-    await this.closeTicketThread(interaction);
   }
 
   async handleDeclineDiscount(interaction: ButtonInteraction): Promise<void> {
@@ -429,7 +446,7 @@ export class BillingCategory extends BaseCategory {
 
     // Ownership gate: the charge must belong to the invoker's own linked Stripe
     // customer. The chargeId rides in the button custom_id, so don't trust it
-    // alone — the panel/registry path asserts this on every action
+    // alone: the panel/registry path asserts this on every action
     // (customerIdOf(charge) !== cus → refuse); the self-service path must too,
     // or a crafted component interaction could refund another account's charge.
     const invokerCustomerId = (await this.sessionStore.getSession(interaction.user.id))?.stripeCustomerId ?? null;
@@ -448,7 +465,7 @@ export class BillingCategory extends BaseCategory {
 
     const amountText = this.stripeClient.formatAmount(charge.amount, charge.currency);
 
-    // Guardrails: on breach, no Stripe call and no lock row — a human takes over.
+    // Guardrails: on breach, no Stripe call and no lock row; a human takes over.
     const breach = await this.checkRefundGuardrails(interaction, charge, chargeId, subscriptionId);
     if (breach) {
       billingLog.warn("billing.refund.blocked", {
@@ -465,13 +482,31 @@ export class BillingCategory extends BaseCategory {
 
     // Money movement via the shared core (Temporal refundWorkflow when active,
     // in-process otherwise): claim → refund → cancel, triple-idempotent.
-    const result = await this.runRefundCore({
+    const result = await this.refundUnderCustomerClaim(interaction.user.id, invokerCustomerId, {
       customerId: interaction.user.id,
       chargeId,
       subscriptionId: subscriptionId || null,
       threadId: interaction.channel?.isThread() ? interaction.channelId : null,
     });
 
+    if (result.outcome === "busy") {
+      await interaction.editReply({
+        embeds: [makeEmbed("Another refund for your account is being processed. Please try again in a few minutes.", COLORS.warn)],
+      });
+      return;
+    }
+    if (result.outcome === "refused") {
+      billingLog.warn("billing.refund.blocked", {
+        "stripe.charge_id": chargeId,
+        "refund.reason": result.reason,
+        "refund.amount": charge.amount,
+        "refund.currency": charge.currency,
+        "discord.user_id": interaction.user.id,
+      });
+      metricCount("billing.refunds", 1, { outcome: "blocked" });
+      await this.convertToManualReview(interaction, result.reason, charge, chargeId, subscriptionId);
+      return;
+    }
     if (result.outcome === "already_processed") {
       await this.disableConfirmButtons(interaction);
       await interaction.editReply({
@@ -524,6 +559,48 @@ export class BillingCategory extends BaseCategory {
     }
   }
 
+  // The guardrails above run before any lock, and the charge claim in the core
+  // only covers one charge, so two confirms for different charges of one
+  // customer could both pass the first-refund check. A per-customer claim is
+  // taken first and the first-refund check runs again under it: whichever
+  // confirm loses either finds the claim held ("busy") or, once the winner's
+  // refund is recorded, a refund on file ("refused").
+  private async refundUnderCustomerClaim(
+    discordUserId: string,
+    stripeCustomerId: string,
+    input: RefundWorkflowInput
+  ): Promise<RefundOutcome | { outcome: "busy" } | { outcome: "refused"; reason: string }> {
+    if (!(await this.sessionStore.claimSelfServiceAction(stripeCustomerId, discordUserId))) {
+      return { outcome: "busy" };
+    }
+    try {
+      if (await this.sessionStore.hasEverBeenRefunded(discordUserId)) {
+        return {
+          outcome: "refused",
+          reason: "User has already received a refund via the bot (self-service refunds are first-time only).",
+        };
+      }
+      try {
+        const history = await this.stripeClient.customerHasAnyRefund(stripeCustomerId);
+        if (history.hasRefund) {
+          return {
+            outcome: "refused",
+            reason: "Customer has already received a refund on Stripe (self-service refunds are first-time only).",
+          };
+        }
+        if (history.truncated) return { outcome: "refused", reason: "Refund history could not be verified." };
+      } catch (error) {
+        billingLog.error("refund history lookup failed", error, { "stripe.charge_id": input.chargeId });
+        return { outcome: "refused", reason: "Refund history could not be verified." };
+      }
+      return await this.runRefundCore(input);
+    } finally {
+      await this.sessionStore.releaseSelfServiceAction(stripeCustomerId).catch((e) =>
+        billingLog.error("self-service refund claim release failed", e, { "stripe.charge_id": input.chargeId })
+      );
+    }
+  }
+
   // Is the retention discount legitimate for this subscription?
   //
   // The offer is "50% off your next month", which only makes sense for a
@@ -534,9 +611,17 @@ export class BillingCategory extends BaseCategory {
   // year. Neither is verifiable from the charge, so both need the
   // subscription.
   //
+  // The offer is once per customer: a customer who already had the retention
+  // coupon (through the bot, or anywhere on Stripe) does not get it again, or
+  // a refund request every month would buy 50% off every month.
+  //
+  // A subscription that already has a discount is not offered it either:
+  // applying the coupon replaces the discounts that are there.
+  //
   // Returns null when the discount is allowed, or a reason when it is not.
-  private async checkDiscountEligibility(subscriptionId: string): Promise<string | null> {
+  private async checkDiscountEligibility(subscriptionId: string, discordUserId: string): Promise<string | null> {
     if (!subscriptionId) return "no subscription resolved for this charge";
+    let customerId: string | null = null;
     try {
       const billing = await this.stripeClient.getSubscriptionBillingContext(subscriptionId);
       if (!billing) return "subscription could not be read";
@@ -545,13 +630,28 @@ export class BillingCategory extends BaseCategory {
       if (billing.status !== "active") return `subscription is ${billing.status}, not an active paid subscription`;
       if (billing.monthsPerPeriod == null) return "billing period could not be determined";
       if (billing.monthsPerPeriod > 1) return "subscription is not billed monthly";
-      return null;
+      if (billing.hasDiscount) return "subscription already has a discount";
+      customerId = billing.customerId;
     } catch (error) {
       billingLog.error("discount eligibility lookup failed", error, {
         "stripe.subscription_id": subscriptionId,
       });
       return "subscription could not be read";
     }
+
+    const couponId = this.stripeClient.retentionCouponId();
+    if (!couponId) return "no retention coupon is configured";
+    if (!customerId) return "customer could not be determined";
+    if (await this.sessionStore.hasEverTakenDiscount(discordUserId)) return "customer already had the retention discount";
+    try {
+      const history = await this.stripeClient.customerHasHadCoupon(customerId, couponId);
+      if (history.had) return "customer already had the retention discount";
+      if (history.truncated) return "discount history could not be verified";
+    } catch (error) {
+      billingLog.error("discount history lookup failed", error, { "stripe.subscription_id": subscriptionId });
+      return "discount history could not be verified";
+    }
+    return null;
   }
 
   // First tripped guardrail as a human-readable reason, or null when all pass.
@@ -561,7 +661,7 @@ export class BillingCategory extends BaseCategory {
     chargeId: string,
     subscriptionId: string
   ): Promise<string | null> {
-    // Blocklisted customers never self-serve money movement — straight to
+    // Blocklisted customers never self-serve money movement, straight to
     // manual review. Both identities are checked: the invoker's linked Stripe
     // customer AND the charge's customer (they can differ on stale links).
     const sessionCustomer = (await this.sessionStore.getSession(interaction.user.id))?.stripeCustomerId ?? null;
@@ -621,7 +721,7 @@ export class BillingCategory extends BaseCategory {
       }
     }
 
-    // Charges must be young: "less than N days ago" — age >= N days breaches.
+    // Charges must be young: "less than N days ago": age >= N days breaches.
     const maxAgeDays = this.settingsStore.refundMaxChargeAgeDays();
     if (maxAgeDays != null && Date.now() - charge.created.getTime() >= maxAgeDays * DAY_MS) {
       return `Charge is older than the self-service refund window of ${maxAgeDays} day(s).`;
@@ -666,7 +766,7 @@ export class BillingCategory extends BaseCategory {
       return "User has already received a refund via the bot (self-service refunds are first-time only).";
     }
 
-    // Stripe-side refund history — catches dashboard/pre-bot/admin refunds the
+    // Stripe-side refund history catches dashboard/pre-bot/admin refunds the
     // local ledger can't see. Both identities are swept (stale links, same as
     // the blocklist above). Errors, truncated sweeps and missing identities all
     // fail safe to manual review.
@@ -758,7 +858,7 @@ export class BillingCategory extends BaseCategory {
 
   // Staff audit trail for every executed or blocked billing action. Goes to the configured
   // audit channel; falls back to an in-thread support-role ping (staff are thread members
-  // since addSupportMembers). Best-effort — never breaks the customer flow.
+  // since addSupportMembers). Best-effort: never breaks the customer flow.
   private async notifyBillingAudit(
     interaction: ButtonInteraction | ChatInputCommandInteraction,
     payload: { action: string; outcome: string; amountText: string; chargeId: string; customerId: string }
@@ -819,46 +919,17 @@ export class BillingCategory extends BaseCategory {
 
   // ---- /charge approve|deny: staff resolution of guardrail-blocked refunds ----
 
-  // The pending review for the current thread. Blocks recorded before this feature
-  // existed only live as bot messages — recover those by parsing the bot's own
-  // "refund blocked" embed and re-fetching the charge from Stripe.
+  // The pending review for the current thread. Only the PendingChargeReview row
+  // counts: thread messages are never read back, since a customer's own
+  // question is posted by the bot too and could imitate a block notice.
   private async findBlockedCharge(thread: ThreadChannel) {
-    const review = await this.sessionStore.getPendingChargeReview(thread.id);
-    if (review) return review;
-
-    // Never resurrect a resolved review from the old message.
-    if (await this.sessionStore.hasChargeReview(thread.id)) return null;
-
-    const messages = await thread.messages.fetch({ limit: 100 }).catch(() => null);
-    if (!messages) return null;
-    for (const message of messages.values()) {
-      if (message.author.id !== thread.client.user?.id) continue;
-      const description = message.embeds[0]?.description ?? "";
-      if (!description.startsWith("Self-service refund blocked")) continue;
-
-      const chargeId = /\*\*Charge:\*\* `([^`]+)`/.exec(description)?.[1];
-      if (!chargeId) continue;
-      const reason = /\*\*Reason:\*\* (.+)/.exec(description)?.[1] ?? "Recovered from thread message";
-
-      const ticket = await this.ticketStore.getByThreadId(thread.id).catch(() => null);
-      if (!ticket?.customerId) return null;
-      const charge = await this.stripeClient.getChargeAmount(chargeId).catch(() => null);
-      if (!charge) return null;
-
-      await this.sessionStore.createPendingChargeReview({
-        threadId: thread.id,
-        chargeId,
-        subscriptionId: null, // unknown for old blocks; cancel falls back to the customer's Stripe account
-        customerId: ticket.customerId,
-        amount: charge.amount,
-        currency: charge.currency,
-        reason,
-      });
-      return this.sessionStore.getPendingChargeReview(thread.id);
-    }
-    return null;
+    return this.sessionStore.getPendingChargeReview(thread.id);
   }
 
+  // /charge approve shows what will actually move before it moves: the live
+  // remaining amount on Stripe (the core refunds the full remainder, not the
+  // amount recorded at block time) and whose charge it is. Ephemeral, so the
+  // customer never sees the prompt; the result is posted to the thread.
   async approveBlockedCharge(interaction: ChatInputCommandInteraction, member: GuildMember): Promise<void> {
     const thread = interaction.channel?.isThread() ? interaction.channel : null;
     if (!thread) {
@@ -866,8 +937,7 @@ export class BillingCategory extends BaseCategory {
       return;
     }
 
-    // Recovery can hit Stripe + message history; ack first.
-    await interaction.deferReply();
+    await interaction.deferReply({ flags: 64 });
 
     const review = await this.findBlockedCharge(thread);
     if (!review) {
@@ -875,8 +945,7 @@ export class BillingCategory extends BaseCategory {
       return;
     }
 
-    // Fresh charge state: it may have been refunded in the Stripe dashboard meanwhile.
-    let charge: { amount: number; currency: string; refunded: boolean };
+    let charge: { amount: number; amountRefunded: number; currency: string; refunded: boolean; customerId: string | null };
     try {
       charge = await this.stripeClient.getChargeAmount(review.chargeId);
     } catch (error) {
@@ -888,6 +957,86 @@ export class BillingCategory extends BaseCategory {
     if (charge.refunded) {
       await this.sessionStore.resolvePendingChargeReview(thread.id, "ALREADY_PROCESSED", member.id);
       await interaction.editReply({ embeds: [makeEmbed("This charge has already been refunded on Stripe. Nothing to do.", COLORS.warn)] });
+      return;
+    }
+
+    const remaining = charge.amount - charge.amountRefunded;
+    const linkedCustomerId =
+      (await this.sessionStore.getSession(review.customerId).catch(() => null))?.stripeCustomerId ?? null;
+    const sameCustomer = !!charge.customerId && charge.customerId === linkedCustomerId;
+
+    const lines = [
+      `**Refund:** ${this.stripeClient.formatAmount(remaining, charge.currency)}` +
+        (charge.amountRefunded > 0
+          ? ` (of ${this.stripeClient.formatAmount(charge.amount, charge.currency)}, ${this.stripeClient.formatAmount(charge.amountRefunded, charge.currency)} already refunded)`
+          : ""),
+      `**Charge:** \`${review.chargeId}\``,
+      `**Charge customer:** ${charge.customerId ? `\`${charge.customerId}\`` : "none"}`,
+      `**Ticket customer:** <@${review.customerId}>, linked to ${linkedCustomerId ? `\`${linkedCustomerId}\`` : "no Stripe customer"}`,
+      `**Blocked because:** ${review.reason}`,
+    ];
+    if (!sameCustomer) {
+      lines.push("", "⚠️ This charge does not belong to the ticket customer's linked Stripe account.");
+    }
+
+    await interaction.editReply({
+      embeds: [
+        new EmbedBuilder()
+          .setTitle("Approve this refund?")
+          .setDescription(lines.join("\n"))
+          .setColor(sameCustomer ? COLORS.warn : COLORS.danger),
+      ],
+      components: [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`charge_appr_ok:${member.id}:${review.chargeId}:${remaining}`)
+            .setLabel("Refund and cancel")
+            .setStyle(ButtonStyle.Danger),
+          new ButtonBuilder()
+            .setCustomId(`charge_appr_no:${member.id}`)
+            .setLabel("Cancel")
+            .setStyle(ButtonStyle.Secondary)
+        ),
+      ],
+    });
+  }
+
+  async cancelBlockedChargeApproval(interaction: ButtonInteraction): Promise<void> {
+    await interaction.update({ embeds: [makeEmbed("Nothing was refunded.", COLORS.neutral)], components: [] });
+  }
+
+  // The confirm button from approveBlockedCharge. The prompt binds the charge
+  // and the amount shown; if either changed since, nothing moves.
+  async confirmBlockedCharge(interaction: ButtonInteraction, member: GuildMember): Promise<void> {
+    const [, , chargeId, shownRaw] = interaction.customId.split(":");
+    const shown = Number(shownRaw);
+    const thread = interaction.channel?.isThread() ? interaction.channel : null;
+
+    await interaction.deferUpdate();
+    const finish = (text: string, color: number) =>
+      interaction.editReply({ embeds: [makeEmbed(text, color)], components: [] });
+
+    const review = thread ? await this.findBlockedCharge(thread) : null;
+    if (!thread || !review || review.chargeId !== chargeId) {
+      await finish("This charge is no longer pending review. Nothing was refunded.", COLORS.warn);
+      return;
+    }
+
+    let charge: { amount: number; amountRefunded: number; refunded: boolean };
+    try {
+      charge = await this.stripeClient.getChargeAmount(review.chargeId);
+    } catch (error) {
+      billingLog.error("charge lookup failed", error, { "stripe.charge_id": review.chargeId });
+      await finish("Couldn't look up the charge on Stripe. Please try again later.", COLORS.danger);
+      return;
+    }
+    if (charge.refunded) {
+      await this.sessionStore.resolvePendingChargeReview(thread.id, "ALREADY_PROCESSED", member.id);
+      await finish("This charge has already been refunded on Stripe. Nothing to do.", COLORS.warn);
+      return;
+    }
+    if (charge.amount - charge.amountRefunded !== shown) {
+      await finish("The charge changed on Stripe since the prompt. Nothing was refunded; run `/charge approve` again.", COLORS.warn);
       return;
     }
 
@@ -903,11 +1052,11 @@ export class BillingCategory extends BaseCategory {
 
     if (result.outcome === "already_processed") {
       await this.sessionStore.resolvePendingChargeReview(thread.id, "ALREADY_PROCESSED", member.id);
-      await interaction.editReply({ embeds: [makeEmbed("This charge has already been processed for a refund or discount.", COLORS.warn)] });
+      await finish("This charge has already been processed for a refund or discount.", COLORS.warn);
       return;
     }
     if (result.outcome === "refund_failed") {
-      await interaction.editReply({ embeds: [makeEmbed("Failed to process the refund. Please try again or handle it in the Stripe dashboard.", COLORS.danger)] });
+      await finish("Failed to process the refund. Please try again or handle it in the Stripe dashboard.", COLORS.danger);
       return;
     }
 
@@ -930,21 +1079,24 @@ export class BillingCategory extends BaseCategory {
     await this.sessionStore.resolvePendingChargeReview(thread.id, "APPROVED", member.id);
 
     const amount = this.stripeClient.formatAmount(refund.amount, refund.currency);
-    await interaction.editReply({
-      content: `<@${review.customerId}>`,
-      embeds: [
-        new EmbedBuilder()
-          .setTitle(cancelFailed ? "Refund Approved" : "Refund Approved & Subscription Cancelled")
-          .setDescription(
-            `After manual review, your refund of **${amount}** has been approved and processed${cancelFailed ? "" : ", and your subscription has been cancelled"}.\n\n` +
-              `Refund ID: \`${refund.refundId}\`\n\n` +
-              (cancelFailed ? "We couldn't cancel your subscription automatically. A support member will take care of it shortly.\n\n" : "") +
-              `It may take 5-10 business days to appear on your statement.`
-          )
-          .setColor(0x57f287),
-      ],
-      allowedMentions: { users: [review.customerId] },
-    });
+    await finish(`Refunded ${amount}.`, COLORS.success);
+    await thread
+      .send({
+        content: `<@${review.customerId}>`,
+        embeds: [
+          new EmbedBuilder()
+            .setTitle(cancelFailed ? "Refund Approved" : "Refund Approved & Subscription Cancelled")
+            .setDescription(
+              `After manual review, your refund of **${amount}** has been approved and processed${cancelFailed ? "" : ", and your subscription has been cancelled"}.\n\n` +
+                `Refund ID: \`${refund.refundId}\`\n\n` +
+                (cancelFailed ? "We couldn't cancel your subscription automatically. A support member will take care of it shortly.\n\n" : "") +
+                `It may take 5-10 business days to appear on your statement.`
+            )
+            .setColor(0x57f287),
+        ],
+        allowedMentions: { users: [review.customerId] },
+      })
+      .catch((e) => billingLog.error("refund approval notice failed", e, { "stripe.charge_id": review.chargeId }));
 
     await this.notifyBillingAudit(interaction, {
       action: "Refund (manual approval)",
@@ -1035,7 +1187,7 @@ export class BillingCategory extends BaseCategory {
       return;
     }
 
-    // No closing tag configured or untracked thread — still close what we can.
+    // No closing tag configured or untracked thread: still close what we can.
     if (ticket) await this.ticketStore.close(thread.id).catch(() => {});
     await thread.setLocked(true).catch(() => {});
     await thread.setArchived(true).catch(() => {});
