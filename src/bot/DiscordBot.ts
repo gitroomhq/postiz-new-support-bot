@@ -32,6 +32,7 @@ import {
   type Guild,
   type GuildMember,
   type ThreadChannel,
+  type MessageActionRowComponentBuilder,
 } from "discord.js";
 import { BotConfig } from "../config";
 import { embed as makeEmbed, COLORS } from "../util/embeds";
@@ -51,6 +52,7 @@ import { EscalationTier, StatusTag } from "../generated/prisma/client";
 import { EscalationTierStore } from "../config/EscalationTierStore";
 import { SessionStore } from "../auth/SessionStore";
 import { OAuthManager } from "../auth/OAuthManager";
+import { AccountLinkDiscord, LINK_CODE_BUTTON, LINK_CODE_MODAL } from "../auth/AccountLinkDiscord";
 import { StripeClient } from "./StripeClient";
 import { GitHubClient } from "./GitHubClient";
 import { CategoryRegistry } from "./CategoryRegistry";
@@ -189,6 +191,7 @@ export class DiscordBot {
   private adminPanelDiscord?: AdminPanelDiscord;
   private dashboard?: Dashboard;
   private dashboardDiscord?: DashboardDiscord;
+  private accountLinkDiscord?: AccountLinkDiscord;
   private queuePanel?: QueueRoute;
   private supportPanel?: MountedPanelRoute;
   private supportDiscord?: SupportDiscord;
@@ -1708,6 +1711,11 @@ export class DiscordBot {
       return;
     }
 
+    if (interaction.customId.startsWith(LINK_CODE_BUTTON)) {
+      await this.accountLink().handleButton(interaction);
+      return;
+    }
+
     if (interaction.customId.startsWith("auth_logout:")) {
       const allowedUserId = interaction.customId.split(":")[1];
       if (interaction.user.id !== allowedUserId) {
@@ -1731,10 +1739,16 @@ export class DiscordBot {
 
     // Not logged in → prompt login
     if (!(await this.sessionStore.isAuthenticated(interaction.user.id))) {
+      // The browser already holds a code (the edited message may be gone).
+      if (this.oauthManager.hasPendingLink(interaction.user.id)) {
+        await interaction.reply({ ...this.accountLink().prompt(interaction.user.id), flags: 64 });
+        return;
+      }
       const authUrl = await this.oauthManager.generateAuthUrl(
         interaction.user.id,
         interaction.channelId,
-        interaction.token
+        interaction.token,
+        interaction.user.username
       );
 
       const embed = new EmbedBuilder()
@@ -1762,6 +1776,22 @@ export class DiscordBot {
     const buttonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(logoutButton);
 
     await interaction.reply({ components: [selectRow, buttonRow], flags: 64 });
+  }
+
+  private accountLink(): AccountLinkDiscord {
+    this.accountLinkDiscord ??= new AccountLinkDiscord(this.oauthManager, (discordUserId) => this.linkedMenu(discordUserId));
+    return this.accountLinkDiscord;
+  }
+
+  // What Start Here shows a linked member: the categories and Logout.
+  private linkedMenu(discordUserId: string): ActionRowBuilder<MessageActionRowComponentBuilder>[] {
+    const selectRow = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(this.buildCategorySelectMenu());
+    const logoutButton = new ButtonBuilder()
+      .setCustomId(`auth_logout:${discordUserId}`)
+      .setLabel("Logout")
+      .setEmoji("🚪")
+      .setStyle(ButtonStyle.Danger);
+    return [selectRow, new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(logoutButton)];
   }
 
   private getBillingCategory(): BillingCategory {
@@ -2028,6 +2058,11 @@ export class DiscordBot {
   }
 
   private async handleModal(interaction: ModalSubmitInteraction): Promise<void> {
+    if (interaction.customId === LINK_CODE_MODAL) {
+      await this.accountLink().handleModal(interaction);
+      return;
+    }
+
     if (interaction.customId === "adminpanel_activate_modal") {
       await this.adminPanelDiscord?.handleModal(interaction);
       return;
@@ -7711,23 +7746,8 @@ export class DiscordBot {
       this.oauthManager,
       async (discordUserId: string, interactionToken: string | null) => {
         if (!interactionToken) return;
-
-        const selectMenu = this.buildCategorySelectMenu();
-        const selectRow = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu);
-
-        const logoutButton = new ButtonBuilder()
-          .setCustomId(`auth_logout:${discordUserId}`)
-          .setLabel("Logout")
-          .setEmoji("🚪")
-          .setStyle(ButtonStyle.Danger);
-
-        const buttonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(logoutButton);
-
         const webhook = new WebhookClient({ id: this.config.discord.clientId, token: interactionToken });
-        await webhook.editMessage("@original", {
-          embeds: [],
-          components: [selectRow, buttonRow],
-        });
+        await webhook.editMessage("@original", this.accountLink().prompt(discordUserId));
       },
       {
         // Secret is read per request: it lives in BotSettings and can change live.
