@@ -7,6 +7,11 @@ import { escapeHtmlText } from "../intercom/IntercomEventExecutor";
 // against a pathological multi-hundred-KB submission blowing the request.
 const MAX_BODY_CHARS = 60_000;
 
+// Opening line of every imported conversation. The feedback form posts to a
+// public DSN with no sign-in behind it, so the email and ids it carries are
+// whatever the sender typed or forged.
+export const UNVERIFIED_SENDER_LINE = "<p><i>[In-app feedback form: sender not verified]</i></p>";
+
 // Feedback text is end-user-controlled: escape everything, then re-introduce
 // structure (blank line = paragraph, single newline = <br>). Intercom bodies
 // are HTML.
@@ -24,7 +29,7 @@ export function buildConversationBody(message: string): string {
     .map((p) => `<p>${p}</p>`);
   if (paragraphs.length === 0) paragraphs.push("<p>(empty feedback message)</p>");
   if (truncated) paragraphs.push("<p><i>[message truncated by import]</i></p>");
-  return paragraphs.join("");
+  return UNVERIFIED_SENDER_LINE + paragraphs.join("");
 }
 
 export interface FeedbackNoteInput {
@@ -43,22 +48,25 @@ export interface FeedbackNoteInput {
 // Agent-facing internal note: Sentry provenance + page context. Customers
 // never see notes, so the debug metadata lives here instead of the opening
 // message. Deliberately minimal (operator-tuned): the conversation already
-// carries the submitter identity and the backdated submission time, and the
-// project is visible behind the Sentry link.
+// carries the submitter and the backdated submission time, and the project is
+// visible behind the Sentry link.
 export function buildMetadataNote(input: FeedbackNoteInput): string {
   const lines: string[] = [];
   lines.push(`<p><b>Sentry feedback</b>${input.shortId ? ` · ${escapeHtmlText(input.shortId)}` : ""}</p>`);
+  lines.push(
+    "<p><b>Sender not verified.</b> Anyone can send this form under any email. " +
+      "Confirm the account owner before acting on account, billing or login requests.</p>"
+  );
   if (input.pageUrl) {
     lines.push(`<p>Page: <a href="${escapeHtmlText(input.pageUrl)}">${escapeHtmlText(input.pageUrl)}</a></p>`);
   }
-  // Account identity the platform stamped on the event. The submitter email is
-  // already the conversation's contact, so only the ids that Intercom does not
-  // otherwise show are repeated here.
+  // Ids the form claims, shown as claims: a lead for finding the account, not
+  // proof of it. A Stripe id never comes from the browser, so one on a
+  // feedback event is forged and left out.
   const ids: string[] = [];
   if (input.identity?.userId) ids.push(`Postiz user: ${escapeHtmlText(input.identity.userId)}`);
   if (input.identity?.orgId) ids.push(`Organization: ${escapeHtmlText(input.identity.orgId)}`);
-  if (input.identity?.stripeCustomerId) ids.push(`Stripe: ${escapeHtmlText(input.identity.stripeCustomerId)}`);
-  if (ids.length > 0) lines.push(`<p>${ids.join("<br>")}</p>`);
+  if (ids.length > 0) lines.push(`<p>Claimed by the form:<br>${ids.join("<br>")}</p>`);
   if (input.permalink) {
     lines.push(`<p><a href="${escapeHtmlText(input.permalink)}">Open in Sentry</a></p>`);
   }

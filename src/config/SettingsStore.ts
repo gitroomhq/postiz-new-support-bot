@@ -5,6 +5,7 @@ import type { SentryRuntimeConfig } from "../util/logger";
 import type { InfluxRuntimeConfig } from "../metrics/InfluxWriter";
 import { decryptSecret, encryptSecret, isVaultKvSentinel, VAULT_KV_SENTINEL } from "../util/crypto";
 import { ENV_PINS, RESEND_KEY_VAR, envBool, envPin, envStr } from "./env";
+import { EndpointCredentialPinnedError, endpointChange, normalizeEndpoint, type EndpointChange } from "./endpointCredential";
 import type { VaultIntegration, VaultRuntimeConfig, VaultService } from "../vault/VaultService";
 import type { SlaTargetEntry } from "../sla/types";
 import { parseOfficeHours, type OfficeHoursSchedule } from "../sla/businessTime";
@@ -1697,10 +1698,17 @@ export class SettingsStore {
     });
   }
 
+  // What saving this Vault address would do to the token (endpointCredential.ts).
+  vaultAddrChange(next: string | null): EndpointChange {
+    return endpointChange(this.vaultAddr(), envStr("VAULT_ADDR") ?? next, envPin("vaultToken") != null);
+  }
+
   // Vault connection settings. The token is encrypted at rest with the LOCAL
   // key (bootstrap credential); pass a field as undefined to leave it
   // unchanged, null/"" to clear it. Callers follow up with
-  // vaultService.reconfigure() so the live client matches.
+  // vaultService.reconfigure() so the live client matches. A new address
+  // without a token in the same save drops the stored token; under an
+  // env-pinned token it throws EndpointCredentialPinnedError instead.
   async updateVault(data: {
     vaultEnabled?: boolean;
     vaultAddr?: string | null;
@@ -1710,15 +1718,26 @@ export class SettingsStore {
     vaultTransitMount?: string;
     vaultTransitKey?: string;
     vaultMigratedAt?: Date | null;
-  }): Promise<void> {
+  }): Promise<{ tokenCleared: boolean }> {
     const { vaultToken, ...rest } = data;
+    let token = vaultToken;
+    let tokenCleared = false;
+    if (data.vaultAddr !== undefined) {
+      const change = this.vaultAddrChange(data.vaultAddr);
+      if (change === "refuse") throw new EndpointCredentialPinnedError(ENV_PINS.vaultToken);
+      if (change === "clear" && token === undefined && this.settings.vaultToken != null) {
+        token = null;
+        tokenCleared = true;
+      }
+    }
     this.settings = await this.prisma.botSettings.update({
       where: { id: "global" },
       data: {
         ...rest,
-        ...(vaultToken !== undefined ? { vaultToken: vaultToken ? encryptSecret(vaultToken) : vaultToken } : {}),
+        ...(token !== undefined ? { vaultToken: token ? encryptSecret(token) : token } : {}),
       },
     });
+    return { tokenCleared };
   }
 
   // ---- Temporal (edited via /config → Temporal; certs live in Vault KV) ----
@@ -1941,21 +1960,37 @@ export class SettingsStore {
     return Boolean(this.postizApiKey() && this.postizBaseUrl());
   }
 
+  // What saving this base URL would do to the API key (endpointCredential.ts).
+  postizBaseUrlChange(next: string | null): EndpointChange {
+    return endpointChange(this.postizBaseUrl(), normalizeEndpoint(next), envPin("postizApiKey") != null);
+  }
+
+  // A new base URL without a key in the same save drops the stored key; under
+  // an env-pinned key it throws EndpointCredentialPinnedError instead.
   async updatePostiz(data: {
     postizLookupEnabled?: boolean;
     postizBaseUrl?: string | null;
     postizApiKey?: string | null;
-  }): Promise<void> {
+  }): Promise<{ keyCleared: boolean }> {
     const { postizApiKey, ...rest } = data;
+    let key = postizApiKey;
+    let keyCleared = false;
+    if (data.postizBaseUrl !== undefined) {
+      const change = this.postizBaseUrlChange(data.postizBaseUrl);
+      if (change === "refuse") throw new EndpointCredentialPinnedError(ENV_PINS.postizApiKey);
+      if (change === "clear" && key === undefined && this.settings.postizApiKey) {
+        key = null;
+        keyCleared = true;
+      }
+    }
     this.settings = await this.prisma.botSettings.update({
       where: { id: "global" },
       data: {
         ...rest,
-        ...(postizApiKey !== undefined
-          ? { postizApiKey: await this.routeSecretWrite("postizApiKey", postizApiKey) }
-          : {}),
+        ...(key !== undefined ? { postizApiKey: await this.routeSecretWrite("postizApiKey", key) } : {}),
       },
     });
+    return { keyCleared };
   }
 
   // ---- Resend (suppression lookups for support) ----

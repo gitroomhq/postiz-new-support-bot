@@ -1,5 +1,6 @@
 import { ActionResult, Badge, Section, SaveResult, StaticField } from "../renderer/contract";
 import { envPin, envPinNote, type EnvPinnedField } from "../../config/env";
+import { EndpointCredentialPinnedError } from "../../config/endpointCredential";
 import { AdminHubContext, ActionRequest, HubModule, SaveRequest, asString } from "./types";
 
 // Infrastructure hub (config group): Vault secret storage + Temporal worker.
@@ -57,7 +58,7 @@ export function makeInfraHub(deps: InfraHubDeps): HubModule {
             value: s.vaultAddr() ?? "",
             placeholder: "https://vault.example.com:8200",
             badge: pinBadge("vaultAddr"),
-            help: envPinNote("vaultAddr"),
+            help: envPinNote("vaultAddr") ?? "Changing it clears the stored token.",
           },
           {
             type: "text",
@@ -177,7 +178,19 @@ export function makeInfraHub(deps: InfraHubDeps): HubModule {
           await deps.vaultReconfigure().catch(() => {});
           await ctx.audit(`set vault enabled → ${v === true}`);
           return { ok: true };
-        case "vaultAddr":
+        case "vaultAddr": {
+          const addr = asString(v);
+          let tokenCleared = false;
+          try {
+            ({ tokenCleared } = await s.updateVault({ vaultAddr: addr }));
+          } catch (e) {
+            if (e instanceof EndpointCredentialPinnedError) return { ok: false, fieldErrors: { vaultAddr: e.message } };
+            throw e;
+          }
+          await deps.vaultReconfigure().catch(() => {});
+          await ctx.audit(`set vaultAddr${tokenCleared ? " (stored token cleared)" : ""}`);
+          return { ok: true };
+        }
         case "vaultKvMount":
         case "vaultKvBasePath":
         case "vaultTransitMount":

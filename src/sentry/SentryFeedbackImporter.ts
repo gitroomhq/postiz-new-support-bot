@@ -12,7 +12,6 @@ import {
 } from "./feedbackFormat";
 import type { SentryFeedbackClient, SentryFeedbackIssue } from "./SentryFeedbackClient";
 import { MAX_ITEM_ATTEMPTS, type SentryFeedbackStore } from "./SentryFeedbackStore";
-import type { PostizOrgLinkStore } from "../postiz/PostizOrgLinkStore";
 
 const syncLog = log.child("sentry:feedback");
 
@@ -80,67 +79,16 @@ export class SentryFeedbackImporter {
     this.assignmentService = service;
   }
 
+  // Feedback identity is never written anywhere that stands for the account
+  // (contact attributes, the organization to Stripe link): the form posts to a
+  // public DSN, so its email, user, organization and Stripe ids are claims
+  // anyone can make. The note shows them as claims instead.
   constructor(
     private sentry: SentryFeedbackClient,
     private intercom: IntercomClient,
     private store: SentryFeedbackStore,
-    private settingsStore: SettingsStore,
-    // Optional: every event read here may carry the organization and Stripe
-    // customer together, which is the only place that pairing is observable.
-    // Recording it is free, so it happens wherever an event is already loaded.
-    private orgLinks?: PostizOrgLinkStore
+    private settingsStore: SettingsStore
   ) {}
-
-  private contactAttrsEnsured = false;
-
-  // Mirrors the account onto the Intercom CONTACT so it renders in Intercom's
-  // own sidebar. Feedback submitters arrive with no Discord ticket behind them,
-  // so the bridge's contact-attribute path never runs for them and this is the
-  // only place they get identified natively.
-  //
-  // The definitions must exist before a value can be written; "already exists"
-  // after the first run is the normal case, so every step is best-effort.
-  private async stampContactIdentity(
-    contactId: string,
-    identity: { userId: string | null; orgId: string | null }
-  ): Promise<void> {
-    if (!identity.userId && !identity.orgId) return;
-    // Guarded as a whole, not per call: this decorates an import that has
-    // already succeeded, so nothing in here may turn a delivered conversation
-    // into a failed item.
-    try {
-      if (!this.contactAttrsEnsured) {
-        this.contactAttrsEnsured = true;
-        await this.intercom
-          .createContactAttribute("postiz_user_id", "Postiz platform user id resolved by the support bot")
-          .catch(() => {});
-        await this.intercom
-          .createContactAttribute("postiz_org_id", "Postiz organization id resolved by the support bot")
-          .catch(() => {});
-      }
-      await this.intercom.updateContact(contactId, {
-        customAttributes: {
-          ...(identity.userId ? { postiz_user_id: identity.userId } : {}),
-          ...(identity.orgId ? { postiz_org_id: identity.orgId } : {}),
-        },
-      });
-    } catch (e) {
-      syncLog.warn("sentry feedback import: contact identity stamp failed", {
-        "intercom.contact_id": contactId,
-        "error.message": e instanceof Error ? e.message : String(e),
-      });
-    }
-  }
-
-  // Never allowed to disturb an import: the mapping is a side benefit.
-  private async harvestLink(identity: { orgId: string | null; stripeCustomerId: string | null }): Promise<void> {
-    if (!this.orgLinks) return;
-    await this.orgLinks.recordIdentity(identity).catch((e) => {
-      syncLog.warn("postiz org link record failed", {
-        "error.message": e instanceof Error ? e.message : String(e),
-      });
-    });
-  }
 
   // force = the /config "Sync Now" button: bypasses the enabled toggle (a
   // deliberate one-shot test) but never the configuration/watermark gate.
@@ -452,7 +400,6 @@ export class SentryFeedbackImporter {
     const feedbackAt = new Date(issue.firstSeen);
     const context = await this.sentry.getFeedbackContext(issue.id);
     ctx.beat();
-    await this.harvestLink(context.identity);
     const email = context.contactEmail;
     if (!email) {
       await this.store.recordSkipped({
@@ -476,7 +423,6 @@ export class SentryFeedbackImporter {
       { email, name: context.name },
       { beforeWrite: ctx.paceWrite, onWarn: (message, fields) => syncLog.warn(message, fields) }
     );
-    await this.stampContactIdentity(match.id, context.identity);
     const fromType = match.role === "lead" ? "lead" : "user";
 
     await ctx.paceWrite();
@@ -660,7 +606,6 @@ export class SentryFeedbackImporter {
       try {
         const context = await this.sentry.getFeedbackContext(row.sentryIssueId);
         beat();
-        await this.harvestLink(context.identity);
         const email = context.contactEmail;
         if (!email) {
           await this.store.markRetried(row.sentryIssueId, now);
@@ -673,7 +618,6 @@ export class SentryFeedbackImporter {
           { email, name: context.name ?? row.contactName },
           { beforeWrite: paceWrite, onWarn: (message, fields) => syncLog.warn(message, fields) }
         );
-        await this.stampContactIdentity(match.id, context.identity);
         await paceWrite();
         const conversationId = await this.intercom.createConversation(
           match.id,

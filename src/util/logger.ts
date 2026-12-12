@@ -71,49 +71,65 @@ function loadProfilingIntegration(): SentryIntegration | null {
   }
 }
 
-export function initSentry(cfg: SentryRuntimeConfig): void {
-  if (!cfg.dsn || sentryEnabled) return;
-  try {
-    const integrations: SentryIntegration[] = [
+// Sentry.init options for a config, apart from the optional profiling addon.
+// Exported for the spec that runs a real request through the SDK.
+export function sentryInitOptions(
+  cfg: SentryRuntimeConfig,
+  extraIntegrations: SentryIntegration[] = []
+): NonNullable<Parameters<typeof Sentry.init>[0]> {
+  return {
+    dsn: cfg.dsn ?? undefined,
+    release: appRelease(),
+    environment: cfg.environment,
+    debug: cfg.debug,
+    sendDefaultPii: cfg.sendDefaultPii,
+    // A non-null rate makes init() attach all auto performance integrations
+    // (Express, Prisma, Postgres, Http, NodeFetch, ...).
+    tracesSampleRate: cfg.tracesSampleRate,
+    enableLogs: cfg.logsEnabled,
+    enableMetrics: true,
+    // Trace-lifecycle profiling: samples whenever a sampled span is active.
+    profileSessionSampleRate: cfg.profilesSampleRate,
+    profileLifecycle: "trace",
+    integrations: [
+      // Incoming request bodies are never captured: panel saves carry
+      // secrets and sign-in forms carry passwords. Replaces the default Http
+      // integration by name; the preload only instruments outgoing requests,
+      // so this option is the one the server subscription runs with.
+      Sentry.httpIntegration({ maxIncomingRequestBodySize: "none" }),
       // Bridge for stray console.* (mostly dependencies): only warn/error to
       // keep noise down. Our own Logger bypasses console entirely (see the
       // output contract above). Self-disables when enableLogs is false.
       Sentry.consoleLoggingIntegration({ levels: ["warn", "error"] }),
-    ];
+      ...extraIntegrations,
+    ],
+    // Backstop redaction: drop request bodies and cookies, scrub
+    // credential-shaped substrings + sensitive query params (single-use panel
+    // token in ?t=, oauth code/state) and secret-keyed headers/fields out of
+    // every outgoing event.
+    beforeSend: (event) => {
+      scrubSentryEvent(event as MutableSentryEvent);
+      return event;
+    },
+    beforeSendTransaction: (event) => {
+      scrubSentryEvent(event as MutableSentryEvent);
+      return event;
+    },
+  };
+}
+
+export function initSentry(cfg: SentryRuntimeConfig): void {
+  if (!cfg.dsn || sentryEnabled) return;
+  try {
+    const extra: SentryIntegration[] = [];
     if (cfg.profilesSampleRate > 0) {
       const profiling = loadProfilingIntegration();
       if (profiling) {
-        integrations.push(profiling);
+        extra.push(profiling);
         profilingAttached = true;
       }
     }
-    Sentry.init({
-      dsn: cfg.dsn,
-      release: appRelease(),
-      environment: cfg.environment,
-      debug: cfg.debug,
-      sendDefaultPii: cfg.sendDefaultPii,
-      // A non-null rate makes init() attach all auto performance integrations
-      // (Express, Prisma, Postgres, Http, NodeFetch, ...).
-      tracesSampleRate: cfg.tracesSampleRate,
-      enableLogs: cfg.logsEnabled,
-      enableMetrics: true,
-      // Trace-lifecycle profiling: samples whenever a sampled span is active.
-      profileSessionSampleRate: cfg.profilesSampleRate,
-      profileLifecycle: "trace",
-      integrations,
-      // Backstop redaction: scrub credential-shaped substrings + sensitive
-      // query params (single-use panel token in ?t=, oauth code/state) and
-      // secret-keyed headers/fields out of every outgoing event.
-      beforeSend: (event) => {
-        scrubEvent(event as MutableSentryEvent);
-        return event;
-      },
-      beforeSendTransaction: (event) => {
-        scrubEvent(event as MutableSentryEvent);
-        return event;
-      },
-    });
+    Sentry.init(sentryInitOptions(cfg, extra));
     sentryEnabled = true;
     log.info("sentry.initialized", {
       "sentry_cfg.environment": cfg.environment,
@@ -306,14 +322,21 @@ export function redactSecrets(s: string): string {
 
 // Sentry beforeSend/beforeSendTransaction scrubber. Typed loosely against the
 // SDK's event shape so it can mutate URL/message/headers/exception in place.
-interface MutableSentryEvent {
+export interface MutableSentryEvent {
   message?: string;
   transaction?: string;
-  request?: { url?: string; query_string?: string; headers?: Record<string, unknown>; cookies?: unknown };
+  request?: {
+    url?: string;
+    query_string?: string;
+    headers?: Record<string, unknown>;
+    cookies?: unknown;
+    data?: unknown;
+  };
   exception?: { values?: Array<{ value?: string }> };
   contexts?: Record<string, Record<string, unknown> | undefined>;
 }
-function scrubEvent(event: MutableSentryEvent): void {
+// Exported for its spec.
+export function scrubSentryEvent(event: MutableSentryEvent): void {
   try {
     if (typeof event.message === "string") event.message = redactSecretString(event.message);
     if (typeof event.transaction === "string") event.transaction = sanitizeUrl(event.transaction);
@@ -326,7 +349,11 @@ function scrubEvent(event: MutableSentryEvent): void {
           if (SECRET_KEY_RE.test(h)) req.headers[h] = REDACTED;
         }
       }
-      if (req.cookies) req.cookies = REDACTED;
+      // Bodies and cookies never leave: a panel save carries a secret under
+      // the key "value", which no key-based scrubber catches.
+      delete req.data;
+      delete req.cookies;
+      if (req.headers && typeof req.headers === "object") delete req.headers.cookie;
     }
     for (const val of event.exception?.values ?? []) {
       if (typeof val.value === "string") val.value = redactSecretString(val.value);
