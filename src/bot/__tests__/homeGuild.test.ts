@@ -130,27 +130,29 @@ test("staff check: an Administrator member of another server is not staff", () =
 });
 
 test("/billing: another server's Administrator and a DM are refused, the home Administrator gets the panel", async () => {
-  const billing = Object.create(BillingAdmin.prototype) as BillingAdmin & { buildRootPanel: () => object };
+  const billing = Object.create(BillingAdmin.prototype) as Record<string, unknown>;
   billing.buildRootPanel = () => ({ content: "root" });
+  const handle = (i: unknown) => (billing.handleCommand as (i: unknown) => Promise<void>).call(billing, i);
   for (const where of ["other", "dm"] as const) {
     const i = interaction(where);
-    await billing.handleCommand(i as never);
+    await handle(i);
     assert.match(JSON.stringify(i.replies), /Administrator permission required/);
     assert.doesNotMatch(JSON.stringify(i.replies), /root/);
   }
   const home = interaction("home");
-  await billing.handleCommand(home as never);
+  await handle(home);
   assert.match(JSON.stringify(home.replies), /root/);
 });
 
 test("/intercom: another server's Administrator is refused, the home Administrator gets the panel", async () => {
-  const admin = Object.create(IntercomAdmin.prototype) as IntercomAdmin & { buildRootPanel: () => Promise<object> };
+  const admin = Object.create(IntercomAdmin.prototype) as Record<string, unknown>;
   admin.buildRootPanel = async () => ({ content: "root" });
+  const handle = (i: unknown) => (admin.handleCommand as (i: unknown) => Promise<void>).call(admin, i);
   const other = interaction("other");
-  await admin.handleCommand(other as never);
+  await handle(other);
   assert.match(JSON.stringify(other.replies), /Administrator permission required/);
   const home = interaction("home");
-  await admin.handleCommand(home as never);
+  await handle(home);
   assert.match(JSON.stringify(home.replies), /root/);
 });
 

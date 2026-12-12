@@ -134,10 +134,13 @@ const realPanel = new AdminPanel(
   [],
   undefined
 );
-realPanel.bindSharedAuth({
-  authenticate: async (cookie) =>
-    cookie === "dash-session" ? { actor: { id: "42", name: "Ada", isAdmin: true }, state: "active" } : null,
-});
+realPanel.bindSharedAuth(
+  {
+    authenticate: async (cookie) =>
+      cookie === "dash-session" ? { actor: { id: "42", name: "Ada", isAdmin: true }, state: "active" } : null,
+  },
+  async (id) => id === "42"
+);
 
 const realServer = new CallbackServer(
   { server: { port: 0 } } as never,
