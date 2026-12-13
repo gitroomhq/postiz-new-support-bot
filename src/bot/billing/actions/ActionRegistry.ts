@@ -1302,6 +1302,9 @@ const invoiceFinalize = defineAction<InvoiceFinalizeParams>({
 interface InvoiceVoidParams {
   invoiceId: string;
   op: "void" | "uncollectible" | "delete_draft";
+  // A void's why, written to the invoice's metadata (support dashboard).
+  reason?: string;
+  intercomRef?: string;
 }
 
 const invoiceVoid = defineAction<InvoiceVoidParams>({
@@ -1315,7 +1318,9 @@ const invoiceVoid = defineAction<InvoiceVoidParams>({
     const invoiceId = o ? idWithPrefix(o.invoiceId, "in_") : null;
     const op = o && (o.op === "void" || o.op === "uncollectible" || o.op === "delete_draft") ? o.op : null;
     if (!invoiceId || !op) return { ok: false, error: "invoiceId (in_…) and op (void|uncollectible|delete_draft) required" };
-    return { ok: true, params: { invoiceId, op } };
+    const reason = op === "void" ? str(o?.reason, 500) : null;
+    const intercomRef = op === "void" ? str(o?.intercomRef, 300) : null;
+    return { ok: true, params: { invoiceId, op, ...(reason ? { reason } : {}), ...(intercomRef ? { intercomRef } : {}) } };
   },
   summarize: (p) =>
     p.op === "void"
@@ -1335,7 +1340,21 @@ const invoiceVoid = defineAction<InvoiceVoidParams>({
   },
   execute: async (ctx, p) => {
     if (p.op === "void") {
-      const invoice = await ctx.stripe.voidInvoice(p.invoiceId, `panel-invvoid-${p.invoiceId}-${ctx.idemScope}`);
+      // Written first: a voided invoice may no longer take it. A failed void
+      // takes it back off.
+      const why: Record<string, string> = {
+        ...(p.reason ? { void_reason: p.reason } : {}),
+        ...(p.intercomRef ? { void_ticket: p.intercomRef } : {}),
+      };
+      const noted = Object.keys(why).length > 0;
+      if (noted) await ctx.stripe.setInvoiceMetadata(p.invoiceId, why, `panel-invvoidwhy-${p.invoiceId}-${ctx.idemScope}`);
+      let invoice: Stripe.Invoice;
+      try {
+        invoice = await ctx.stripe.voidInvoice(p.invoiceId, `panel-invvoid-${p.invoiceId}-${ctx.idemScope}`);
+      } catch (e) {
+        if (noted) await ctx.stripe.setInvoiceMetadata(p.invoiceId, { void_reason: "", void_ticket: "" }).catch(() => undefined);
+        throw e;
+      }
       await ctx.moneyOut?.recordWriteOff(invoice, "action").catch(() => undefined);
       exportBillingEvent({
         event: "write_off",

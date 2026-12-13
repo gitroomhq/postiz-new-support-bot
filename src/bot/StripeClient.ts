@@ -2519,6 +2519,10 @@ export class StripeClient {
     return this.stripe.invoices.pay(invoiceId, {}, idempotencyKey ? { idempotencyKey } : undefined);
   }
 
+  async setInvoiceMetadata(invoiceId: string, metadata: Stripe.MetadataParam, idempotencyKey?: string): Promise<Stripe.Invoice> {
+    return this.stripe.invoices.update(invoiceId, { metadata }, idempotencyKey ? { idempotencyKey } : undefined);
+  }
+
   async voidInvoice(invoiceId: string, idempotencyKey?: string): Promise<Stripe.Invoice> {
     return this.stripe.invoices.voidInvoice(invoiceId, {}, idempotencyKey ? { idempotencyKey } : undefined);
   }
