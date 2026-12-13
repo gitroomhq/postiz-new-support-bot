@@ -102,7 +102,7 @@ export function makeSupportHub(deps: {
                   stamp(r.createdAt),
                   r.actorName,
                   r.customerName ? `${r.customerName} (${r.customerId})` : r.customerId,
-                  r.reason ? `${r.summary}: ${r.reason}` : r.summary,
+                  [r.reason ? `${r.summary}: ${r.reason}` : r.summary, r.intercomRef ? `(ticket ${r.intercomRef})` : ""].filter(Boolean).join(" "),
                   [STATUS_LABEL[r.status] ?? r.status, r.outcome].filter(Boolean).join(", "),
                 ],
                 rowActions: [],
