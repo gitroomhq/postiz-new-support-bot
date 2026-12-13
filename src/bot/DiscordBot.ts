@@ -32,6 +32,7 @@ import {
   type Guild,
   type GuildMember,
   type ThreadChannel,
+  type MessageActionRowComponentBuilder,
 } from "discord.js";
 import { BotConfig } from "../config";
 import { embed as makeEmbed, COLORS } from "../util/embeds";
@@ -51,6 +52,7 @@ import { EscalationTier, StatusTag } from "../generated/prisma/client";
 import { EscalationTierStore } from "../config/EscalationTierStore";
 import { SessionStore } from "../auth/SessionStore";
 import { OAuthManager } from "../auth/OAuthManager";
+import { AccountLinkDiscord, LINK_CODE_BUTTON, LINK_CODE_MODAL } from "../auth/AccountLinkDiscord";
 import { StripeClient } from "./StripeClient";
 import { GitHubClient } from "./GitHubClient";
 import { CategoryRegistry } from "./CategoryRegistry";
@@ -60,6 +62,7 @@ import { AuditLogger } from "./AuditLogger";
 import { KnowledgeBaseScheduler } from "./KnowledgeBaseScheduler";
 import { StripeWebhookHandler } from "./StripeWebhookHandler";
 import { CallbackServer } from "../server/CallbackServer";
+import { homeGuildId, isHomeAdmin, isHomeGuild, isHomeMember, leaveIfForeign } from "./homeGuild";
 import { BillingCategory } from "../categories/BillingCategory";
 import { BaseCategory, TicketContext } from "../categories/BaseCategory";
 import { IntercomSyncService, BridgeSourceMessage, isIntercomExempt } from "../intercom/IntercomSyncService";
@@ -122,6 +125,7 @@ import {
 import { reconfigureInflux, pingInflux, influxActive } from "../metrics/InfluxWriter";
 import { VaultService, VAULT_INTEGRATIONS, type VaultTestReport } from "../vault/VaultService";
 import { envPin, type EnvPinnedField } from "../config/env";
+import { EndpointCredentialPinnedError } from "../config/endpointCredential";
 import type { TemporalOpsBinding, TemporalProducers } from "../temporal/producers";
 import { describeSaResult } from "../temporal/searchAttributes";
 import { SINGLETONS } from "../temporal/types";
@@ -188,6 +192,7 @@ export class DiscordBot {
   private adminPanelDiscord?: AdminPanelDiscord;
   private dashboard?: Dashboard;
   private dashboardDiscord?: DashboardDiscord;
+  private accountLinkDiscord?: AccountLinkDiscord;
   private queuePanel?: QueueRoute;
   private supportPanel?: MountedPanelRoute;
   private supportDiscord?: SupportDiscord;
@@ -434,8 +439,8 @@ export class DiscordBot {
   // null when they are not or left the server. Throws when Discord cannot be
   // asked, so a session survives a short outage instead of ending.
   async staffMemberById(discordUserId: string): Promise<{ name: string } | null> {
-    const guild = this.client.guilds.cache.first();
-    if (!guild) throw new Error("not in a server yet");
+    const guild = this.client.guilds.cache.get(homeGuildId());
+    if (!guild) throw new Error("not in the home server yet");
     let member: GuildMember;
     try {
       member = await guild.members.fetch(discordUserId);
@@ -447,9 +452,31 @@ export class DiscordBot {
     return this.isStaffMember(member) ? { name: member.displayName } : null;
   }
 
+  // Whether a user is an Administrator of the home server right now (the
+  // admin panel's bridge from a dashboard session). False when Discord cannot
+  // say: the bridge fails closed, the panel's own Discord sign-in remains.
+  async homeAdminById(discordUserId: string): Promise<boolean> {
+    const guild = this.client.guilds.cache.get(homeGuildId());
+    if (!guild) return false;
+    const member = await guild.members.fetch(discordUserId).catch(() => null);
+    return !!member && member.permissions.has(PermissionFlagsBits.Administrator);
+  }
+
   private setupEventHandlers(): void {
     this.client.once("ready", () => {
       this.discordLog.info("bot ready", { "bot.tag": this.client.user?.tag ?? "" });
+      const homePresent = this.client.guilds.cache.has(homeGuildId());
+      if (!homePresent) {
+        this.discordLog.error("the bot is not in its home server", undefined, { "discord.guild_id": homeGuildId() });
+      }
+      for (const guild of this.client.guilds.cache.values()) {
+        void leaveIfForeign(guild, "ready", homePresent);
+      }
+    });
+
+    // The new server is in the cache already, so "home present" is asked by id.
+    this.client.on("guildCreate", (guild) => {
+      void leaveIfForeign(guild, "guildCreate", this.client.guilds.cache.has(homeGuildId()));
     });
 
     this.client.on("interactionCreate", (interaction) => {
@@ -458,6 +485,7 @@ export class DiscordBot {
 
     // Reconcile ticket status with actions taken outside the bot's own UI.
     this.client.on("guildMemberRemove", (member) => {
+      if (!isHomeMember(member)) return;
       this.handleMemberLeave(member).catch((e) => this.reportHandlerError("guildMemberRemove", e));
     });
 
@@ -465,15 +493,19 @@ export class DiscordBot {
     // removal reopens the ones the block closed. An uncached member's update
     // arrives as guildMemberAvailable, with no earlier roles to compare.
     this.client.on("guildMemberUpdate", (oldMember, newMember) => {
+      if (!isHomeMember(newMember)) return;
       this.handleMemberBlockChange(oldMember, newMember).catch((e) => this.reportHandlerError("guildMemberUpdate", e));
     });
 
     this.client.on("guildMemberAvailable", (member) => {
       if (member.partial) return; // the GuildMember partial is off, so never in practice
+      if (!isHomeMember(member)) return;
       this.handleMemberBlockChange(null, member).catch((e) => this.reportHandlerError("guildMemberAvailable", e));
     });
 
+    // Ticket threads live in the home server only.
     this.client.on("messageCreate", (message) => {
+      if (!isHomeGuild(message.guildId)) return;
       this.handleMessage(message).catch((e) => this.reportHandlerError("messageCreate", e));
     });
 
@@ -481,14 +513,17 @@ export class DiscordBot {
     // correction parts (Intercom has no part-edit API). A customer deleting a
     // leaked secret must not leave it silently frozen in the Intercom copy.
     this.client.on("messageUpdate", (_oldMessage, newMessage) => {
+      if (!isHomeGuild(newMessage.guildId)) return;
       this.handleMessageEdit(newMessage).catch((e) => this.reportHandlerError("messageUpdate", e));
     });
 
     this.client.on("messageDelete", (message) => {
+      if (!isHomeGuild(message.guildId)) return;
       this.handleMessageDelete(message).catch((e) => this.reportHandlerError("messageDelete", e));
     });
 
     this.client.on("threadUpdate", (oldThread, newThread) => {
+      if (!isHomeGuild(newThread.guildId)) return;
       this.handleThreadUpdate(oldThread, newThread).catch((e) => this.reportHandlerError("threadUpdate", e));
     });
   }
@@ -1022,6 +1057,13 @@ export class DiscordBot {
   }
 
   private async handleInteraction(interaction: Interaction): Promise<void> {
+    // Another server is refused before any handler runs: its Administrators
+    // are nobody here. DMs pass on, and every admin and staff gate refuses
+    // them (no home-server member behind them).
+    if (interaction.guildId && !isHomeGuild(interaction.guildId)) {
+      await this.refuseForeignInteraction(interaction);
+      return;
+    }
     await withDiscordSpan(this.interactionSpanCtx(interaction), async () => {
       if (interaction.isChatInputCommand()) {
         await this.handleCommand(interaction);
@@ -1597,8 +1639,9 @@ export class DiscordBot {
 
   // Old messages permanently carry components of retired agent features:
   // answer them with a notice instead of Discord's generic "interaction
-  // failed". (csat: and create_issue: stay live: legacy customer surfaces.)
+  // failed". (csat: stays live: a legacy customer surface.)
   private static readonly DEAD_BUTTON_PREFIXES = [
+    "create_issue:", // auto-answer "create a GitHub issue"
     "feedback_yes:", // auto-answer "did this help?"
     "feedback_no:",
     "ai_draft_", // /ai draft post/discard
@@ -1678,8 +1721,21 @@ export class DiscordBot {
       return;
     }
 
-    if (interaction.customId.startsWith("create_issue:")) {
-      await this.handleCreateIssue(interaction);
+    // /charge approve confirm prompt: only the staff member who ran it, and
+    // their staff role is checked again at the click.
+    if (interaction.customId.startsWith("charge_appr_ok:") || interaction.customId.startsWith("charge_appr_no:")) {
+      if (interaction.user.id !== interaction.customId.split(":")[1]) {
+        await interaction.reply({ embeds: [makeEmbed("Only the staff member who ran /charge approve can use this.", COLORS.danger)], flags: 64 });
+        return;
+      }
+      const member = await this.requireSupportOrAdmin(interaction);
+      if (!member) return;
+      const billing = this.getBillingCategory();
+      if (interaction.customId.startsWith("charge_appr_ok:")) {
+        await billing.confirmBlockedCharge(interaction, member);
+      } else {
+        await billing.cancelBlockedChargeApproval(interaction);
+      }
       return;
     }
 
@@ -1707,6 +1763,11 @@ export class DiscordBot {
       return;
     }
 
+    if (interaction.customId.startsWith(LINK_CODE_BUTTON)) {
+      await this.accountLink().handleButton(interaction);
+      return;
+    }
+
     if (interaction.customId.startsWith("auth_logout:")) {
       const allowedUserId = interaction.customId.split(":")[1];
       if (interaction.user.id !== allowedUserId) {
@@ -1730,10 +1791,16 @@ export class DiscordBot {
 
     // Not logged in → prompt login
     if (!(await this.sessionStore.isAuthenticated(interaction.user.id))) {
+      // The browser already holds a code (the edited message may be gone).
+      if (this.oauthManager.hasPendingLink(interaction.user.id)) {
+        await interaction.reply({ ...this.accountLink().prompt(interaction.user.id), flags: 64 });
+        return;
+      }
       const authUrl = await this.oauthManager.generateAuthUrl(
         interaction.user.id,
         interaction.channelId,
-        interaction.token
+        interaction.token,
+        interaction.user.username
       );
 
       const embed = new EmbedBuilder()
@@ -1761,6 +1828,22 @@ export class DiscordBot {
     const buttonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(logoutButton);
 
     await interaction.reply({ components: [selectRow, buttonRow], flags: 64 });
+  }
+
+  private accountLink(): AccountLinkDiscord {
+    this.accountLinkDiscord ??= new AccountLinkDiscord(this.oauthManager, (discordUserId) => this.linkedMenu(discordUserId));
+    return this.accountLinkDiscord;
+  }
+
+  // What Start Here shows a linked member: the categories and Logout.
+  private linkedMenu(discordUserId: string): ActionRowBuilder<MessageActionRowComponentBuilder>[] {
+    const selectRow = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(this.buildCategorySelectMenu());
+    const logoutButton = new ButtonBuilder()
+      .setCustomId(`auth_logout:${discordUserId}`)
+      .setLabel("Logout")
+      .setEmoji("🚪")
+      .setStyle(ButtonStyle.Danger);
+    return [selectRow, new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(logoutButton)];
   }
 
   private getBillingCategory(): BillingCategory {
@@ -2027,6 +2110,11 @@ export class DiscordBot {
   }
 
   private async handleModal(interaction: ModalSubmitInteraction): Promise<void> {
+    if (interaction.customId === LINK_CODE_MODAL) {
+      await this.accountLink().handleModal(interaction);
+      return;
+    }
+
     if (interaction.customId === "adminpanel_activate_modal") {
       await this.adminPanelDiscord?.handleModal(interaction);
       return;
@@ -2088,113 +2176,6 @@ export class DiscordBot {
       postizUserId: session.postizUserId,
       stripeCustomerId: session.stripeCustomerId,
     });
-  }
-
-  private async handleCreateIssue(interaction: ButtonInteraction): Promise<void> {
-    const parts = interaction.customId.split(":");
-    const allowedUserId = parts[1];
-    const issueLabel = parts[2] || "feature-request";
-
-    if (interaction.user.id !== allowedUserId) {
-      await interaction.reply({ embeds: [makeEmbed("Only the original requester can create this issue.", COLORS.danger)], flags: 64 });
-      return;
-    }
-
-    await interaction.deferReply();
-
-    try {
-      const thread = interaction.channel;
-      if (!thread || !thread.isThread()) {
-        await interaction.editReply({ embeds: [makeEmbed("Could not find the thread.", COLORS.danger)] });
-        return;
-      }
-
-      // Prefer the DB-stored verbatim question (nothing else from the thread,
-      // so no incidental customer PII lands in the public repo). The AI answer
-      // comes from the legacy embed scan; this button only exists on old
-      // auto-answer messages (the auto-answer itself was retired).
-      const ticket = await this.ticketStore.getByThreadId(thread.id).catch(() => null);
-      let userQuestion = ticket?.question ?? "";
-      let aiAnswer = "";
-      if (!userQuestion || !aiAnswer) {
-        const messages = await thread.messages.fetch({ limit: 10 });
-        const ordered = [...messages.values()].reverse();
-        if (!userQuestion) {
-          const q = ordered.find((m) => m.embeds.length > 0 && m.embeds[0].title === "Your question");
-          userQuestion = q?.embeds[0].description || "Issue from Discord";
-        }
-        if (!aiAnswer) {
-          aiAnswer = ordered
-            .filter((m) => m.embeds.length > 0 && m.embeds[0].title !== "Your question")
-            .map((m) => m.embeds[0].description)
-            .filter(Boolean)
-            .join("\n\n");
-        }
-      }
-
-      const isBug = issueLabel === "bug";
-      const heading = isBug ? "Bug Report" : "Feature Request";
-      const titlePrefix = isBug ? "Bug:" : "Feature request:";
-
-      const issueBody = [
-        `## ${heading}`,
-        ``,
-        `**User report:** ${userQuestion}`,
-        ``,
-        `## AI answer`,
-        ``,
-        aiAnswer || "No AI answer was recorded.",
-        ``,
-        `---`,
-        `*Created from Discord support bot by <@${interaction.user.id}>*`,
-      ].join("\n");
-
-      const issueUrl = await this.githubClient.createIssue(
-        `${titlePrefix} ${userQuestion.slice(0, 100)}`,
-        issueBody,
-        [issueLabel],
-        this.settingsStore.githubRepo()
-      );
-
-      log.child("github").info("github.issue.created", {
-        "ticket.thread_id": interaction.channel?.isThread() ? interaction.channelId : "",
-        "issue.label": issueLabel,
-        "issue.url": issueUrl,
-      });
-      void this.audit.log({
-        title: "🐙 GitHub issue created",
-        actor: interaction.user.displayName,
-        actorIconUrl: interaction.user.displayAvatarURL(),
-        threadId: interaction.channel?.isThread() ? interaction.channelId : undefined,
-        fields: [
-          { name: "Issue", value: issueUrl, inline: true },
-          { name: "Type", value: issueLabel, inline: true },
-        ],
-      });
-
-      // Disable the button after use
-      const disabledButton = new ButtonBuilder()
-        .setCustomId(interaction.customId)
-        .setLabel("Issue Created")
-        .setEmoji("✅")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(true);
-      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(disabledButton);
-      await interaction.message.edit({ components: [row] });
-
-      const embed = new EmbedBuilder()
-        .setTitle("GitHub Issue Created")
-        .setDescription(`Your ${isBug ? "bug report" : "feature request"} has been submitted!\n\n[View Issue](${issueUrl})`)
-        .setColor(0x57f287);
-
-      await interaction.editReply({ embeds: [embed] });
-    } catch (error) {
-      log.child("github").error("issue creation failed", error, {
-        "ticket.thread_id": interaction.channel?.isThread() ? interaction.channelId : "",
-        "issue.label": issueLabel,
-      });
-      await interaction.editReply({ embeds: [makeEmbed("Failed to create the GitHub issue. Please try again later.", COLORS.danger)] });
-    }
   }
 
   // ---- CSAT (1-5 star rating on ticket close, usually via DM) ----
@@ -2297,18 +2278,34 @@ export class DiscordBot {
 
   // ---- Permission helpers ----
 
+  private async refuseForeignInteraction(interaction: Interaction): Promise<void> {
+    this.discordLog.warn("interaction from another server refused", {
+      "discord.guild_id": interaction.guildId ?? "",
+      "discord.user_id": interaction.user.id,
+      "discord.interaction_type": interaction.type,
+      "discord.command": interaction.isCommand() || interaction.isAutocomplete() ? interaction.commandName : "",
+      "discord.custom_id": interaction.isMessageComponent() || interaction.isModalSubmit() ? interaction.customId : "",
+    });
+    if (interaction.isAutocomplete()) {
+      await interaction.respond([]).catch(() => undefined);
+    } else if (interaction.isRepliable()) {
+      await interaction.reply({ content: "This bot only works in the Postiz server.", flags: 64 }).catch(() => undefined);
+    }
+  }
+
   private async fetchMember(interaction: Interaction): Promise<GuildMember | null> {
     if (!interaction.guild) return null;
     return interaction.guild.members.fetch(interaction.user.id).catch(() => null);
   }
 
   private isAdmin(interaction: ButtonInteraction | StringSelectMenuInteraction | RoleSelectMenuInteraction | ChannelSelectMenuInteraction | ChatInputCommandInteraction | ModalSubmitInteraction): boolean {
-    return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ?? false;
+    return isHomeAdmin(interaction);
   }
 
-  // Staff = Administrator or a member of any escalation-tier role (legacy support
-  // role while no tiers are configured).
+  // Staff = a home-server member who is Administrator or holds any
+  // escalation-tier role (legacy support role while no tiers are configured).
   private isStaffMember(member: GuildMember): boolean {
+    if (!isHomeMember(member)) return false;
     if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
     return this.tierStore
       .staffRoleIds(this.settingsStore.supportRoleId())
@@ -4507,17 +4504,31 @@ export class DiscordBot {
         });
         return;
       }
-      await s.updateVault({
-        vaultAddr: addr || null,
-        // Blank token = leave the stored (encrypted) one unchanged.
-        ...(token ? { vaultToken: token } : {}),
-      });
+      let tokenCleared = false;
+      try {
+        ({ tokenCleared } = await s.updateVault({
+          vaultAddr: addr || null,
+          // Blank token = leave the stored (encrypted) one unchanged, unless
+          // the address changed: then the store drops it.
+          ...(token ? { vaultToken: token } : {}),
+        }));
+      } catch (e) {
+        if (!(e instanceof EndpointCredentialPinnedError)) throw e;
+        await interaction.reply({ embeds: [makeEmbed(e.message, COLORS.danger)], flags: 64 });
+        return;
+      }
       await this.vault.service.reconfigure();
       // The Influx token may be vault-held; a now-working connection revives it.
       await reconfigureInflux(s.influxConfig());
       // Deliberately no token value in the audit line.
-      this.auditConfig(interaction, `Vault connection updated (addr ${addr || "N/A"}${token ? ", token set" : ""})`);
-      await replyWithState("Vault connection saved", token ? ["vaultAddr", "vaultToken"] : ["vaultAddr"]);
+      this.auditConfig(
+        interaction,
+        `Vault connection updated (addr ${addr || "N/A"}${token ? ", token set" : tokenCleared ? ", stored token cleared" : ""})`
+      );
+      await replyWithState(
+        tokenCleared ? "Vault address saved and the stored token cleared: enter the token for the new address" : "Vault connection saved",
+        token ? ["vaultAddr", "vaultToken"] : ["vaultAddr"]
+      );
       return;
     }
 
@@ -5960,7 +5971,7 @@ export class DiscordBot {
       await interaction.deferReply({ flags: 64 });
       // /config is admin-gated at the entry point, but this is destructive and
       // irreversible, so the handler re-checks rather than trusting that.
-      if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+      if (!this.isAdmin(interaction)) {
         await interaction.editReply({
           embeds: [makeEmbed("Administrator permission is required to rebuild analytics.", COLORS.danger)],
         });
@@ -6496,14 +6507,21 @@ export class DiscordBot {
       // write-only key below where blank means "keep".
       update.postizBaseUrl = !baseUrlInput || clears(baseUrlInput) ? null : baseUrlInput;
       if (keyInput) update.postizApiKey = clears(keyInput) ? null : keyInput;
-      await this.settingsStore.updatePostiz(update);
+      let keyCleared = false;
+      try {
+        ({ keyCleared } = await this.settingsStore.updatePostiz(update));
+      } catch (e) {
+        if (!(e instanceof EndpointCredentialPinnedError)) throw e;
+        await interaction.reply({ embeds: [makeEmbed(e.message, COLORS.danger)], flags: 64 });
+        return;
+      }
       this.postizClient?.clearCache();
 
       // Deliberately no key value in the audit line.
       this.auditConfig(
         interaction,
         `Postiz lookup updated (base URL ${update.postizBaseUrl ?? "cleared"}, API key ${
-          keyInput ? (clears(keyInput) ? "cleared" : "set") : "unchanged"
+          keyInput ? (clears(keyInput) ? "cleared" : "set") : keyCleared ? "cleared with the base URL" : "unchanged"
         })`
       );
 
@@ -6514,8 +6532,10 @@ export class DiscordBot {
       await interaction.reply({
         embeds: [
           makeEmbed(
-            `Postiz lookup settings saved.${note} Use Test Connection to check the key before enabling.`,
-            COLORS.success
+            keyCleared
+              ? "Postiz base URL saved and the stored API key cleared: enter the key for the new URL."
+              : `Postiz lookup settings saved.${note} Use Test Connection to check the key before enabling.`,
+            keyCleared ? COLORS.warn : COLORS.success
           ),
         ],
         flags: 64,
@@ -7653,10 +7673,16 @@ export class DiscordBot {
     for (let attempt = 0; attempt < delays.length; attempt++) {
       if (delays[attempt] > 0) await new Promise((r) => setTimeout(r, delays[attempt]));
       try {
-        await this.rest.put(Routes.applicationCommands(this.config.discord.clientId), {
+        // The home server only. The global set is emptied, so no other
+        // server (or DM) is offered a command at all.
+        await this.rest.put(Routes.applicationGuildCommands(this.config.discord.clientId, homeGuildId()), {
           body: commands,
         });
-        this.discordLog.info("slash commands registered", { "commands.count": commands.length });
+        await this.rest.put(Routes.applicationCommands(this.config.discord.clientId), { body: [] });
+        this.discordLog.info("slash commands registered", {
+          "commands.count": commands.length,
+          "discord.guild_id": homeGuildId(),
+        });
         return;
       } catch (e) {
         const last = attempt === delays.length - 1;
@@ -7687,23 +7713,8 @@ export class DiscordBot {
       this.oauthManager,
       async (discordUserId: string, interactionToken: string | null) => {
         if (!interactionToken) return;
-
-        const selectMenu = this.buildCategorySelectMenu();
-        const selectRow = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu);
-
-        const logoutButton = new ButtonBuilder()
-          .setCustomId(`auth_logout:${discordUserId}`)
-          .setLabel("Logout")
-          .setEmoji("🚪")
-          .setStyle(ButtonStyle.Danger);
-
-        const buttonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(logoutButton);
-
         const webhook = new WebhookClient({ id: this.config.discord.clientId, token: interactionToken });
-        await webhook.editMessage("@original", {
-          embeds: [],
-          components: [selectRow, buttonRow],
-        });
+        await webhook.editMessage("@original", this.accountLink().prompt(discordUserId));
       },
       {
         // Secret is read per request: it lives in BotSettings and can change live.

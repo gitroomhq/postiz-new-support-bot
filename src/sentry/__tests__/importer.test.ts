@@ -12,6 +12,8 @@ import type { SettingsStore } from "../../config/SettingsStore";
 interface Harness {
   importer: SentryFeedbackImporter;
   ops: string[];
+  // Conversation and note bodies, in the order they were sent.
+  bodies: string[];
   ledger: Map<string, { status: string; attempts: number }>;
   recorded: Array<{ attemptAt: Date; lastSyncAt?: Date; watermarkAt?: Date; error: string | null }>;
 }
@@ -63,6 +65,7 @@ const context = (email: string | null, message = "hello"): SentryFeedbackContext
 
 function makeHarness(opts: HarnessOpts = {}): Harness {
   const ops: string[] = [];
+  const bodies: string[] = [];
   const ledger = new Map<string, { status: string; attempts: number }>(
     (opts.existingLedgerIds ?? []).map((id) => [id, { status: "imported", attempts: 0 }])
   );
@@ -115,16 +118,24 @@ function makeHarness(opts: HarnessOpts = {}): Harness {
       ops.push(`ic.unarchive:${contactId}`);
       if (opts.unarchiveFails) throw new IntercomHttpError(400, "marked for permanent deletion and is not restorable");
     },
-    async createConversation(contactId: string, _body: string, _createdAtIso?: string, fromType = "user") {
+    async createConversation(contactId: string, body: string, _createdAtIso?: string, fromType = "user") {
       ops.push(`ic.createConversation:${contactId}:${fromType}`);
+      bodies.push(body);
       convCallCount++;
       if (opts.failNthConversation === convCallCount) throw new IntercomHttpError(500, "boom");
       return `conv-${contactId}`;
     },
-    async replyAsAdmin(conversationId: string, input: { note?: boolean }) {
+    async replyAsAdmin(conversationId: string, input: { note?: boolean; body?: string }) {
       ops.push(`ic.note:${conversationId}:${input.note ? "note" : "reply"}`);
+      bodies.push(input.body ?? "");
       if (opts.noteFails) throw new IntercomHttpError(500, "note boom");
       return { partId: "p1" };
+    },
+    async createContactAttribute(name: string) {
+      ops.push(`ic.contactAttr.create:${name}`);
+    },
+    async updateContact(contactId: string) {
+      ops.push(`ic.contact.update:${contactId}`);
     },
     async findOrCreateTag(name: string) {
       ops.push(`ic.tag.ensure:${name}`);
@@ -218,7 +229,7 @@ function makeHarness(opts: HarnessOpts = {}): Harness {
     },
   } as unknown as SettingsStore;
 
-  return { importer: new SentryFeedbackImporter(sentry, intercom, store, settings), ops, ledger, recorded };
+  return { importer: new SentryFeedbackImporter(sentry, intercom, store, settings), ops, bodies, ledger, recorded };
 }
 
 test("unconfigured or disabled ticks skip without touching Sentry or Intercom", async () => {
@@ -417,6 +428,28 @@ test("existing user-role contact is reused; conversation → ledger → decorati
     "ic.tag.ensure:sentry-feedback",
     "ic.tag.apply:conv-user-7",
   ]);
+});
+
+test("feedback identity is a claim: nothing is stamped on the contact and both bodies say so", async () => {
+  // Anyone can post to the public DSN with a customer's email and ids.
+  const forged: SentryFeedbackContext = {
+    ...context("victim@example.com", "please cancel my subscription"),
+    identity: { userId: "usr_victim", email: "victim@example.com", orgId: "org_victim", stripeCustomerId: "cus_attacker" },
+  };
+  const h = makeHarness({
+    issues: [issue("1", "2026-07-20T11:00:00Z")],
+    contexts: { "1": forged },
+    emailMatches: [{ id: "user-7", role: "user" }],
+  });
+  const result = await h.importer.tick(false);
+  assert.equal(result.imported, 1);
+  assert.ok(!h.ops.some((o) => o.startsWith("ic.contact")), "no contact attribute is created or written");
+  const [conversationBody, note] = h.bodies;
+  assert.ok(conversationBody.startsWith("<p><i>[In-app feedback form: sender not verified]</i></p>"));
+  assert.ok(conversationBody.includes("please cancel my subscription"));
+  assert.ok(note.includes("Sender not verified."));
+  assert.ok(note.includes("Claimed by the form:<br>Postiz user: usr_victim<br>Organization: org_victim"));
+  assert.ok(!note.includes("cus_attacker"), "a Stripe id never comes from the browser");
 });
 
 test("lead-only match is reused with fromType lead", async () => {

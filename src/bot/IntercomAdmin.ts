@@ -1,5 +1,4 @@
 import {
-  PermissionFlagsBits,
   ButtonStyle,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
@@ -32,8 +31,9 @@ import { AssignmentHub } from "./intercomadmin/hubs/AssignmentHub";
 import { AutomationHub } from "./intercomadmin/hubs/AutomationHub";
 import { MaintenanceHub } from "./intercomadmin/hubs/MaintenanceHub";
 import { QueueHub } from "./intercomadmin/hubs/QueueHub";
+import { isHomeAdmin } from "./homeGuild";
 
-// Admin-only /intercom panel: all behavioral Intercom configuration — bridge
+// Admin-only /intercom panel: all behavioral Intercom configuration: bridge
 // mode/maps, the SLA manager, automation (inactivity sweeper + per-tag
 // reminder texts) and maintenance tools. Thin facade over RouteEntry hubs
 // (the /billing pattern); connection settings (token/secret/region/fallback
@@ -113,7 +113,7 @@ export class IntercomAdmin {
   }
 
   // The Discord client (and DiscordBot's thread-history fetcher) exist only
-  // after the bot is constructed — DiscordBot's constructor binds them here.
+  // after the bot is constructed; DiscordBot's constructor binds them here.
   bindDiscord(binding: DiscordBinding): void {
     this.discordBinding = binding;
   }
@@ -143,7 +143,7 @@ export class IntercomAdmin {
           await interaction.editReply(await this.buildRootPanel());
         },
       },
-      // Billing-action access panels (canvas/panel authorization) — rendered
+      // Billing-action access panels (canvas/panel authorization), rendered
       // here with Back → icadmin_root; their INTERNAL config_bact_*/
       // config_badm_* component ids keep routing through DiscordBot's
       // existing /config handlers, so behavior is identical from both homes.
@@ -171,7 +171,7 @@ export class IntercomAdmin {
         match: "prefix",
         handler: async (interaction) => {
           const area = interaction.customId.split(":")[1];
-          // Hub panels need async data — defer, then render.
+          // Hub panels need async data: defer, then render.
           await interaction.deferUpdate();
           const panel = await this.buildHubPanel(area);
           await interaction.editReply(panel);
@@ -310,10 +310,11 @@ export class IntercomAdmin {
 
   // default_member_permissions:"8" only hides the command; this runtime
   // re-check on EVERY entry point is the actual gate (channel-level permission
-  // overrides can expose components to non-admins — invoker is hostile).
+  // overrides can expose components to non-admins; invoker is hostile).
   private async requireAdmin(interaction: AdminGateInteraction): Promise<boolean> {
-    // memberPermissions is null in DMs, so DM use is implicitly rejected too.
-    if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true;
+    // An Administrator of the home server, in it: another server's
+    // Administrators and DMs are refused.
+    if (isHomeAdmin(interaction)) return true;
     await interaction
       .reply({ embeds: [makeEmbed("Administrator permission required.", COLORS.danger)], flags: 64 })
       .catch(() => undefined);

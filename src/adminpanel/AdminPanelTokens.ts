@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { SettingsStore } from "../config/SettingsStore";
+import { isHomeGuild } from "../bot/homeGuild";
 
 // Short-lived SINGLE-USE link tokens for the admin web panel (/config +
 // /intercom). Format: "a1.<base64url(JSON payload)>.<hex HMAC-SHA256>", signed
@@ -13,7 +14,7 @@ import { SettingsStore } from "../config/SettingsStore";
 // Security model (mirrors PanelTokens):
 //  - The link token is NOT the API credential. GET /admin/panel exchanges it
 //    exactly once (jti consumed server-side) for an HttpOnly SameSite=Strict
-//    session cookie — a leaked URL is dead after first use.
+//    session cookie: a leaked URL is dead after first use.
 //  - Tokens + sessions embed adminPanelEpoch; bumping it ("Revoke Admin Panel
 //    Links") invalidates everything outstanding instantly, independently of the
 //    Stripe-panel epoch.
@@ -27,12 +28,12 @@ export type AdminPanelGroup = "config" | "intercom";
 
 export interface AdminPanelTokenPayload {
   sub: string; // Discord user id (the admin who ran /config or /intercom)
-  gid: string; // Discord guild id — scope for channel/role pickers
+  gid: string; // Discord guild id, scope for channel/role pickers
   an: string; // admin display name (page banner)
   panel: AdminPanelGroup; // landing hub group
   adm: true; // admin-at-mint (only admins can run the command)
-  jti: string; // single-use id — consumed at exchange; also the pending correlation id
-  epo: number; // adminPanelEpoch at mint — revocation lever
+  jti: string; // single-use id, consumed at exchange; also the pending correlation id
+  epo: number; // adminPanelEpoch at mint, the revocation lever
   iat: number; // ms epoch
   exp: number; // ms epoch
 }
@@ -41,7 +42,8 @@ export class AdminPanelTokens {
   constructor(private settingsStore: SettingsStore) {}
 
   async mint(input: { userId: string; guildId: string; adminName: string; panel: AdminPanelGroup }): Promise<string> {
-    // The link carries a bearer-ish secret in the URL for its one first click —
+    if (!isHomeGuild(input.guildId)) throw new Error("Admin panel links are only minted for the home server.");
+    // The link carries a bearer-ish secret in the URL for its one first click:
     // refuse to mint onto plain http (localhost excepted for dev).
     const base = this.settingsStore.resolvedPublicBaseUrl();
     if (base && !base.startsWith("https://") && !/^https?:\/\/(localhost|127\.0\.0\.1)/.test(base)) {
@@ -67,7 +69,7 @@ export class AdminPanelTokens {
 
   // null = invalid, expired, or revoked (epoch mismatch). Constant-time MAC
   // compare (hash-then-compare). Single-use enforcement (jti) is the caller's
-  // job — verify itself is pure.
+  // job; verify itself is pure.
   verify(token: string): AdminPanelTokenPayload | null {
     const secret = this.settingsStore.panelTokenSecret();
     if (!secret || typeof token !== "string") return null;

@@ -16,7 +16,8 @@ const sessions = { get: () => null } as never;
 
 function panelWith(auth: { actor: { id: string; name: string; isAdmin: boolean }; state: string } | null) {
   const panel = new AdminPanel(settings, {} as never, sessions, {} as never, [], undefined);
-  panel.bindSharedAuth({ authenticate: async () => auth });
+  // "42" (Ada) is an Administrator of the home server; nobody else is.
+  panel.bindSharedAuth({ authenticate: async () => auth }, async (id) => id === "42");
   return panel;
 }
 
@@ -110,4 +111,27 @@ test("the bootstrap shell posts to its own api path and offers no way back", () 
   const html = renderAdminShell({ nonce: "N", apiBase: "/admin/panel" });
   assert.match(html, /"\/admin\/panel\/api\/"/);
   assert.ok(!/Back to dashboard/.test(html), "no back link on the standalone mount");
+});
+
+test("shared login: an admin dashboard session of somebody who is not a home-server Administrator is refused", async () => {
+  // Dashboard sessions carry no server. One made before the home-server lock
+  // may belong to another server's Administrator who allowlisted himself, so
+  // the bridge asks Discord, not the session.
+  const panel = panelWith({ actor: { id: "666", name: "Mallory", isAdmin: true }, state: "active" });
+  const api = (await panel.api("activation-status", "cookie", {})) as { json: Record<string, unknown> };
+  assert.equal(api.json.state, "expired");
+  const shell = (await panel.page("", "dash-session", { basePath: "/panel/config" })) as { status: number };
+  assert.equal(shell.status, 401);
+});
+
+test("shared login: when Discord cannot say, the bridge refuses", async () => {
+  const panel = new AdminPanel(settings, {} as never, sessions, {} as never, [], undefined);
+  panel.bindSharedAuth(
+    { authenticate: async () => ({ actor: { id: "42", name: "Ada", isAdmin: true }, state: "active" }) },
+    async () => {
+      throw new Error("Discord is down");
+    }
+  );
+  const res = (await panel.api("activation-status", "cookie", {})) as { json: Record<string, unknown> };
+  assert.equal(res.json.state, "expired");
 });

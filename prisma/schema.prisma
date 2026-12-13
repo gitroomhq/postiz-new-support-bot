@@ -457,6 +457,10 @@ model BotSettings {
   // LOCKDOWN) kills every outstanding dashboard link and session instantly,
   // independent of the other two panels.
   dashboardEpoch          Int     @default(0)
+  // Set on the first start of the version that locked the bot to its home
+  // Discord server: that start bumped the dashboard and admin panel epochs,
+  // ending every session made while other servers' Administrators counted.
+  guildLockAppliedAt      DateTime?
   // Intercom Queue (/queue, edited via /intercom → Queue): a standalone web
   // view of the tickets waiting on a teammate reply, signed in with Intercom
   // OAuth instead of the dashboard login. Ships OFF (routes answer 404).

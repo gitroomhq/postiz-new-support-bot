@@ -8,7 +8,8 @@ import { log } from "../util/logger";
 import { metricCount } from "../util/instrument";
 import { exportIntercomWebhook } from "../metrics/MetricsExporter";
 import { TemporalBufferedError } from "../temporal/producers";
-import { mountPanel, parseCookies, PANEL_SECURITY_HEADERS, type MountedPanelRoute } from "./panelMount";
+import { mountPanel, parseCookies, PANEL_SECURITY_HEADERS, sameOriginApiRequest, type MountedPanelRoute } from "./panelMount";
+import { renderLinkPage } from "./linkPage";
 import type { QueueRoute } from "../queue/QueuePanel";
 import type { QueueRedirect } from "../queue/QueueAuth";
 import { renderQueueNavigation } from "../queue/html/queueNavigation";
@@ -95,7 +96,8 @@ export class CallbackServer {
   constructor(
     private config: BotConfig,
     private oauthManager: OAuthManager,
-    private onAuthSuccess?: (discordUserId: string, interactionToken: string | null) => Promise<void>,
+    // Fires once the browser holds a link code: Discord asks for it.
+    private onLinkPending?: (discordUserId: string, interactionToken: string | null) => Promise<void>,
     private intercomWebhook?: IntercomWebhookRoute,
     private intercomCanvas?: IntercomCanvasRoute,
     private stripeWebhook?: StripeWebhookRoute,
@@ -118,38 +120,98 @@ export class CallbackServer {
   }
 
   private setupRoutes(): void {
+    // Postiz OAuth return. The state is bound to the Discord user who pressed
+    // Start Here, not to this browser, so the GET only names that account and
+    // asks; the same-origin POST exchanges the code and returns a code the
+    // Discord user types back into Discord. Nothing is stored until then
+    // (OAuthManager.completeLink).
+    const linkHeaders = (nonce: string) => ({
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy":
+        `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; ` +
+        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+      // The URL carries the authorization code: never leak it in a Referer.
+      "Referrer-Policy": "no-referrer",
+      ...PANEL_SECURITY_HEADERS,
+    });
+    const plain = (res: express.Response, status: number, text: string) => {
+      res.status(status).set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", ...PANEL_SECURITY_HEADERS }).send(text);
+    };
+
     this.app.get("/callback", async (req, res) => {
       const { code, state, error } = req.query;
 
       if (error) {
-        res.status(400).send("Authorization denied. You can close this window.");
+        plain(res, 400, "Authorization denied. You can close this window.");
         return;
       }
 
-      if (!code || !state) {
-        res.status(400).send("Missing code or state parameter.");
+      if (typeof code !== "string" || typeof state !== "string" || !code || !state) {
+        plain(res, 400, "Missing code or state parameter.");
+        return;
+      }
+      if (!this.allowPanelIp(req.ip)) {
+        plain(res, 429, "Too many requests.");
         return;
       }
 
       try {
-        const { discordUserId, interactionToken } = await this.oauthManager.handleCallback(
-          code as string,
-          state as string
-        );
-
-        res.send("Successfully authenticated! You can close this window and return to Discord.");
-        httpLog.info("oauth.callback.completed", { "discord.user_id": discordUserId });
-
-        try {
-          if (this.onAuthSuccess) {
-            await this.onAuthSuccess(discordUserId, interactionToken);
-          }
-        } catch {
-          // Interaction token may have expired — that's fine, they'll see it works when they click Start Here again
+        const target = await this.oauthManager.describeState(state);
+        if (!target) {
+          plain(res, 400, "This link has expired or was already used. Press Start Here in Discord again.");
+          return;
         }
+        const nonce = randomBytes(16).toString("base64");
+        res.status(200).set(linkHeaders(nonce)).send(renderLinkPage({ code, state, ...target }, nonce));
+      } catch (err) {
+        httpLog.error("oauth callback page failed", err);
+        plain(res, 500, "Authentication failed. Please try again.");
+      }
+    });
+
+    this.app.post("/callback", express.json({ limit: "4kb" }), async (req, res) => {
+      const json = (status: number, body: object) => {
+        res.status(status).set({ "Cache-Control": "no-store", ...PANEL_SECURITY_HEADERS }).json(body);
+      };
+      if (!this.allowPanelIp(req.ip)) {
+        json(429, { ok: false, error: "Too many requests." });
+        return;
+      }
+      if (!sameOriginApiRequest(req)) {
+        httpLog.warn("oauth callback cross-origin rejected", {
+          "http.sec_fetch_site": req.header("sec-fetch-site") ?? "",
+          "http.origin": req.header("origin") ?? "",
+        });
+        json(403, { ok: false, error: "forbidden" });
+        return;
+      }
+      const body = (req.body ?? {}) as { code?: unknown; state?: unknown };
+      const code = typeof body.code === "string" ? body.code.slice(0, 512) : "";
+      const state = typeof body.state === "string" ? body.state.slice(0, 128) : "";
+      if (!code || !state) {
+        json(400, { ok: false, error: "Missing code or state parameter." });
+        return;
+      }
+
+      let result: Awaited<ReturnType<OAuthManager["handleCallback"]>>;
+      try {
+        result = await this.oauthManager.handleCallback(code, state);
       } catch (err) {
         httpLog.error("oauth callback failed", err);
-        res.status(500).send("Authentication failed. Please try again.");
+        json(400, { ok: false, error: "This link has expired or was already used. Press Start Here in Discord again." });
+        return;
+      }
+      httpLog.info("oauth.callback.awaiting_code", { "discord.user_id": result.discordUserId });
+      json(200, { ok: true, linkCode: result.linkCode });
+
+      try {
+        if (this.onLinkPending) {
+          await this.onLinkPending(result.discordUserId, result.interactionToken);
+        }
+      } catch {
+        // The interaction token may have expired; Start Here shows the code prompt again.
       }
     });
 

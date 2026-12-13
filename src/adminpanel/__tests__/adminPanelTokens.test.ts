@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { AdminPanelTokens } from "../AdminPanelTokens";
 import { AdminPanelSessions } from "../AdminPanelSessions";
 import type { SettingsStore } from "../../config/SettingsStore";
+import { DEFAULT_HOME_GUILD_ID } from "../../bot/homeGuild";
 
 // Fake SettingsStore covering exactly the surface AdminPanelTokens touches.
 // NOTE the admin panel keys off adminPanelEpoch (separate revocation lever from
@@ -23,7 +24,7 @@ function fakeSettings(overrides: { epoch?: number; baseUrl?: string | null } = {
   };
 }
 
-const MINT_INPUT = { userId: "42", guildId: "g1", adminName: "Agent Ada", panel: "config" as const };
+const MINT_INPUT = { userId: "42", guildId: DEFAULT_HOME_GUILD_ID, adminName: "Agent Ada", panel: "config" as const };
 
 test("mint → verify round-trip carries user, guild, name, panel, adm, jti, epoch", async () => {
   const { store } = fakeSettings();
@@ -32,7 +33,7 @@ test("mint → verify round-trip carries user, guild, name, panel, adm, jti, epo
   const p = tokens.verify(token);
   assert.ok(p);
   assert.equal(p!.sub, "42");
-  assert.equal(p!.gid, "g1");
+  assert.equal(p!.gid, DEFAULT_HOME_GUILD_ID);
   assert.equal(p!.an, "Agent Ada");
   assert.equal(p!.panel, "config");
   assert.equal(p!.adm, true);

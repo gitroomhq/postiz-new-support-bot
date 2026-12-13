@@ -1,6 +1,7 @@
 import { Badge, Opt, Section } from "../renderer/contract";
 import { ActionResult, SaveResult } from "../renderer/contract";
 import { envPin, envPinNote } from "../../config/env";
+import { EndpointCredentialPinnedError } from "../../config/endpointCredential";
 import { AdminHubContext, ActionRequest, HubModule, SaveRequest, asBoundedFloat, asString, oneOf } from "./types";
 
 // Integrations hub (config group): the Intercom CONNECTION (bridge/SLA/automation
@@ -120,7 +121,7 @@ export function makeIntegrationsHub(deps: IntegrationsHubDeps): HubModule {
             key: "postizBaseUrl",
             label: "Backend base URL",
             value: s.postizBaseUrl() ?? "",
-            help: "Origin the /public/v1 routes hang off, for example https://api.postiz.com. Point at the backend, not the frontend.",
+            help: "Origin the /public/v1 routes hang off, for example https://api.postiz.com. Point at the backend, not the frontend. Changing it clears the stored API key.",
           },
           {
             type: "text",
@@ -266,10 +267,16 @@ export function makeIntegrationsHub(deps: IntegrationsHubDeps): HubModule {
           if (url && !/^https?:\/\//i.test(url)) {
             return { ok: false, fieldErrors: { postizBaseUrl: "Enter a full http(s) URL." } };
           }
-          await s.updatePostiz({ postizBaseUrl: url });
+          let keyCleared = false;
+          try {
+            ({ keyCleared } = await s.updatePostiz({ postizBaseUrl: url }));
+          } catch (e) {
+            if (e instanceof EndpointCredentialPinnedError) return { ok: false, fieldErrors: { postizBaseUrl: e.message } };
+            throw e;
+          }
           // The URL is not a secret, but the key it is used with is, so the
           // audit line records the change without echoing either.
-          await ctx.audit(`set postiz base url → ${url ?? "none"}`);
+          await ctx.audit(`set postiz base url → ${url ?? "none"}${keyCleared ? " (stored api key cleared)" : ""}`);
           return { ok: true };
         }
         case "postizApiKey": {

@@ -6,7 +6,6 @@ import {
   ChatInputCommandInteraction,
   ModalBuilder,
   ModalSubmitInteraction,
-  PermissionFlagsBits,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
@@ -14,6 +13,7 @@ import { SettingsStore } from "../config/SettingsStore";
 import { AdminPanelGroup, AdminPanelTokens } from "./AdminPanelTokens";
 import { AdminPanelSessions } from "./AdminPanelSessions";
 import { log } from "../util/logger";
+import { isHomeAdmin, isHomeGuild } from "../bot/homeGuild";
 
 const dLog = log.child("adminpanel:discord");
 
@@ -37,8 +37,8 @@ export class AdminPanelDiscord {
       await interaction.reply({ content: "Administrator permission required.", flags: 64 });
       return;
     }
-    if (!interaction.guildId) {
-      await interaction.reply({ content: "Run this in a server.", flags: 64 });
+    if (!interaction.guildId || !isHomeGuild(interaction.guildId)) {
+      await interaction.reply({ content: "Run this in the Postiz server.", flags: 64 });
       return;
     }
     const base = this.settings.resolvedPublicBaseUrl();
@@ -163,7 +163,7 @@ export class AdminPanelDiscord {
   }
 
   private isAdmin(interaction: ButtonInteraction | ModalSubmitInteraction | ChatInputCommandInteraction): boolean {
-    return !!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+    return isHomeAdmin(interaction);
   }
 }
 

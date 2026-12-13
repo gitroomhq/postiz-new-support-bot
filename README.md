@@ -29,6 +29,8 @@ Almost everything is configured live through the admin-only **`/config`** panel 
 
 **Required:** `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `STRIPE_SECRET_KEY`, `DATABASE_URL`. Also `ANTHROPIC_API_KEY` for the AI CLI.
 
+**Home server:** the bot serves the Postiz Discord server only (id `1243410146097500202`, set in `src/bot/homeGuild.ts`; `DISCORD_GUILD_ID` overrides it, and a malformed value stops the start). Slash commands are registered there alone, it leaves any other server it is added to, and every admin and staff check counts only that server's roles and permissions.
+
 **Optional** (feature-gating, or first-boot seeds that `/config` then owns): `DISCORD_THREADS_CHANNEL_ID`, `DISCORD_SUPPORT_ROLE_ID`, `POSTIZ_FRONTEND_URL`, `POSTIZ_API_URL`, `POSTIZ_CLIENT_ID`, `POSTIZ_CLIENT_SECRET`, `POSTIZ_CALLBACK_URL`, `GH_BOT_TOKEN`, `GH_BOT_REPO`, `STRIPE_DISCOUNT_COUPON_ID`, `SERVER_PORT` (default 3000), `SENTRY_DSN`, `INTERCOM_*`, `SCHEMA_DRIFT_STRICT`, `RESEND_API_KEY`.
 
 **`RESEND_API_KEY` is a fallback, not an override**: it is used only while `/config → Integrations → Resend` holds no key of its own, and a stored key wins. That is the reverse of `POSTIZ_ADMIN_TOKEN` (which pins the Postiz admin key) and of the infrastructure pins below, on purpose: a deploy's variable is often the sending-only key Postiz itself uses, which cannot read the suppression list, and a Full access replacement has to be settable by someone with no access to the environment.

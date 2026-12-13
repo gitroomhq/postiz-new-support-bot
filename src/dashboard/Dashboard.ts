@@ -5,6 +5,7 @@ import { actionByKey } from "../bot/billing/actions/ActionRegistry";
 import type { ActionActor } from "../bot/billing/actions/BillingActionService";
 import { DashboardAuthProvider, DashboardAuthResult } from "./DashboardAuth";
 import { DashboardCtx, DashboardSectionModule, validId } from "./sections/types";
+import { operatorMayRun } from "./operatorActions";
 import type { GlobalSearch } from "./search/GlobalSearch";
 import type { HomeMetrics } from "./metrics/HomeMetrics";
 import {
@@ -248,6 +249,9 @@ export class Dashboard implements MountedPanelRoute {
         case "action": {
           const key = typeof request.key === "string" ? request.key.slice(0, 64) : "";
           if (key.startsWith("section:")) {
+            if (!auth.actor.isAdmin && !operatorMayRun(key)) {
+              return { status: 200, json: { ok: false, error: "Only dashboard admins can run this action." } };
+            }
             const page = typeof request.page === "string" ? request.page.slice(0, 64) : "";
             const module = this.modules.find((m) => m.action && m.ownsPage(page));
             if (!module?.action) return { status: 404, json: { ok: false, error: "Unknown action." } };
