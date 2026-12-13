@@ -96,6 +96,14 @@ export class SupportData {
     });
   }
 
+  // An invoice as Stripe has it now (a void re-checks it, never the cache).
+  async invoice(invoiceId: string): Promise<Stripe.Invoice | null> {
+    return this.stripe.getInvoice(invoiceId).catch((e) => {
+      if ((e as { code?: string })?.code === "resource_missing") return null;
+      throw e;
+    });
+  }
+
   private async load(customerId: string): Promise<CustomerSnapshot | null> {
     const customer = await this.stripe.getCustomer(customerId).catch((e) => {
       if ((e as { code?: string })?.code === "resource_missing") return null;

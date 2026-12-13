@@ -122,7 +122,7 @@ export interface RecentCustomer {
   openedAt: Date;
 }
 
-export type SupportActionKind = "refund" | "cancel" | "uncancel" | "details" | "unsuppress";
+export type SupportActionKind = "refund" | "cancel" | "uncancel" | "details" | "unsuppress" | "void";
 export type SupportActionStatus = "done" | "failed" | "queued" | "rejected" | "refused" | "expired" | "withdrawn";
 
 // How My activity and the /config log group the statuses.
@@ -267,6 +267,7 @@ const LEGACY_KIND: Record<string, SupportActionKind> = {
   "customer.update_details": "details",
   "charge.refund_partial": "refund",
   "subscription.cancel": "cancel",
+  "invoice.void": "void",
 };
 
 function legacyRow(a: BillingApproval) {

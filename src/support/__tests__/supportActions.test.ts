@@ -4,6 +4,7 @@ import type Stripe from "stripe";
 import type { StripeClient } from "../../bot/StripeClient";
 import type { ApprovalStore, BillingApproval } from "../../bot/billing/ApprovalStore";
 import { BillingActionService, type ScopedBinding } from "../../bot/billing/actions/BillingActionService";
+import { actionByKey, type ActionExecCtx } from "../../bot/billing/actions/ActionRegistry";
 import type { SettingsStore } from "../../config/SettingsStore";
 import type { SessionStore } from "../../auth/SessionStore";
 import type { PostizIdentityService, PostizOrgSummary } from "../../postiz/PostizIdentityService";
@@ -14,6 +15,7 @@ import { SupportViews, declineReason, pastTense } from "../supportViews";
 import { settledFrom, type SupportActionLog, type SupportLookupLog } from "../SupportStores";
 import { outcomeMessage } from "../SupportDiscord";
 import type { StripBlock, SupportBlock } from "../contract";
+import { parseTicketRef } from "../ticketRef";
 
 // What support may do from /support without an admin: refund, cancel and
 // change details while the approval switch is off, queue all of it while it
@@ -137,7 +139,15 @@ interface Fixture {
   approvalOn?: boolean;
   denied?: string[];
   outcome?: "executed" | "queued" | "failed";
+  invoices?: Array<Record<string, unknown>>;
+  waitingVoid?: string;
+  noteFails?: boolean;
 }
+
+const PAID = { id: "in_1", customer: "cus_A1", number: "7C1F-0011", status: "paid", total: 4900, amount_due: 4900, currency: "usd", created: T - DAY, hosted_invoice_url: "https://invoice.stripe.com/i/abc", invoice_pdf: "https://pay.stripe.com/invoice/abc/pdf" };
+const OPEN = { id: "in_open", customer: "cus_A1", number: "7C1F-0012", status: "open", total: 4900, amount_due: 4900, currency: "usd", created: T - DAY };
+const FOREIGN = { id: "in_other", customer: "cus_B2", number: "9A9A-0001", status: "open", total: 900, amount_due: 900, currency: "usd", created: T - DAY };
+const KNOWN_TICKET = { number: "146041426", conversationId: "215477272382280" };
 
 function views(fx: Fixture = {}) {
   const charges = fx.charges ?? [charge("ch_ok"), charge("ch_part", { amount_refunded: 900 }), charge("ch_disp", { disputed: true }), charge("ch_fail", { status: "failed", captured: false, outcome: { reason: "insufficient_funds" } as Stripe.Charge.Outcome })];
@@ -150,10 +160,12 @@ function views(fx: Fixture = {}) {
     getCustomer: async (id: string) => ({ id, name: "Nordlicht Media GmbH", email: "billing@nordlicht-media.de", address: { country: "DE" } }),
     listTaxIds: async () => [],
     listAllSubscriptions: async () => ({ subscriptions: subs }),
-    listInvoices: async () => ({
-      invoices: [{ id: "in_1", number: "7C1F-0011", status: "paid", total: 4900, currency: "usd", created: T - DAY, hosted_invoice_url: "https://invoice.stripe.com/i/abc", invoice_pdf: "https://pay.stripe.com/invoice/abc/pdf" }],
-      hasMore: false,
-    }),
+    listInvoices: async () => ({ invoices: fx.invoices ?? [PAID], hasMore: false }),
+    getInvoice: async (id: string) => {
+      const inv = [...(fx.invoices ?? [PAID]), FOREIGN].find((x) => x.id === id);
+      if (!inv) throw Object.assign(new Error("missing"), { code: "resource_missing" });
+      return inv;
+    },
     listCharges: async () => ({ charges, hasMore: false }),
     getCharge: async (id: string) => {
       const c = charges.find((x) => x.id === id);
@@ -166,6 +178,7 @@ function views(fx: Fixture = {}) {
   const calls: Array<{ key: string; params: Record<string, unknown>; context: unknown }> = [];
   const recorded: Array<Record<string, unknown>> = [];
   const removed: string[] = [];
+  const notes: Array<{ conversationId: string; body: string }> = [];
   const actions = {
     effectiveMode: (key: string) => (fx.denied?.includes(key) ? "denied" : "queue"),
     requestScoped: async (_b: unknown, _a: unknown, key: string, params: Record<string, unknown>, context: unknown) => {
@@ -189,7 +202,11 @@ function views(fx: Fixture = {}) {
   } as unknown as EmailDeliverabilityService;
   const v = new SupportViews({
     data: new SupportData(stripe, postiz, () => NOW),
-    approvals: { findActionableFor: async () => null, listActionableFor: async () => [] } as unknown as ApprovalStore,
+    approvals: {
+      findActionableFor: async () => null,
+      listActionableFor: async (key: string) =>
+        key === "invoice.void" && fx.waitingVoid ? [{ id: "apr_w", paramsJson: { invoiceId: fx.waitingVoid, op: "void" } }] : [],
+    } as unknown as ApprovalStore,
     actions,
     lookups: {
       record: async () => {},
@@ -199,9 +216,16 @@ function views(fx: Fixture = {}) {
     settings: { supportDashApproval: () => !!fx.approvalOn },
     email,
     money: stripe,
+    intercom: {
+      conversationForTicketNumber: (n: string) => (n === KNOWN_TICKET.number ? KNOWN_TICKET.conversationId : null),
+      note: async (conversationId: string, body: string) => {
+        if (fx.noteFails) throw new Error("403");
+        notes.push({ conversationId, body });
+      },
+    },
     now: () => NOW,
   });
-  return { v, calls, recorded, removed };
+  return { v, calls, recorded, removed, notes };
 }
 
 const ACTOR = { id: SUPPORT.id, name: "Mara", sessionIdHash: "h" };
@@ -371,4 +395,122 @@ test("an outcome DM names the activity line", () => {
     outcomeMessage(row, "https://bot.example/support", "Refund $49.00, Visa 4242"),
     "**Approved:** Enno approved your request for Nordlicht (refund $49.00, Visa 4242).\nhttps://bot.example/support/customer/cus_A1"
   );
+});
+
+// ---- invoice voids ----
+
+const VOID_WHY = { reason: "Charged twice for November", intercomRef: "#146041426" };
+
+async function invoiceRows(v: SupportViews) {
+  const table = (await customerPage(v)).find((b) => b.type === "table") as TableBlock;
+  return (id: string) => table.rows.find((r) => r.id === id)!;
+}
+
+test("an open invoice offers Void with a reason and a ticket; a paid one does not", async () => {
+  const { v } = views({ invoices: [PAID, OPEN] });
+  const row = await invoiceRows(v);
+  assert.ok(!row("in_1").actions?.some((a) => a.key === "void_invoice"));
+  const button = row("in_open").actions?.find((a) => a.key === "void_invoice") as ActionButton;
+  assert.deepEqual(button.params, { customerId: "cus_A1", invoiceId: "in_open" });
+  assert.deepEqual(button.inputs?.map((i) => i.key), ["reason", "intercomRef"]);
+  assert.equal(button.submitLabel, "Void invoice");
+  assert.equal(button.summary, "7C1F-0012, $49.00 due, Nov 15, 2026");
+});
+
+test("Void disappears when its level is off and waits while a void is queued", async () => {
+  const off = await invoiceRows(views({ invoices: [OPEN], denied: ["invoice.void"] }).v);
+  assert.equal(off("in_open").actions, undefined);
+  const waiting = await invoiceRows(views({ invoices: [OPEN], approvalOn: true, waitingVoid: "in_open" }).v);
+  assert.equal(waiting("in_open").actions?.[0].disabledReason, "A void for this invoice is waiting for approval.");
+});
+
+test("a void runs invoice.void with its reason and ticket, is logged and noted on the ticket", async () => {
+  const { v, calls, recorded, notes } = views({ invoices: [OPEN] });
+  const res = await v.action(ACTOR, "void_invoice", { customerId: "cus_A1", invoiceId: "in_open", ...VOID_WHY });
+  assert.deepEqual(res, { ok: true, text: "Invoice 7C1F-0012 voided." });
+  assert.deepEqual(calls.map((c) => [c.key, c.params]), [["invoice.void", { invoiceId: "in_open", op: "void", reason: VOID_WHY.reason, intercomRef: "146041426" }]]);
+  assert.deepEqual(calls[0].context, { reason: VOID_WHY.reason, intercomRef: "146041426" });
+  assert.equal(recorded[0].kind, "void");
+  assert.equal(recorded[0].summary, "Void invoice 7C1F-0012, $49.00");
+  assert.equal(pastTense(recorded[0].summary as string), "Voided invoice 7C1F-0012, $49.00");
+  assert.deepEqual(notes, [
+    { conversationId: KNOWN_TICKET.conversationId, body: "**Invoice voided** by Mara from /support: 7C1F-0012, $49.00\nReason: Charged twice for November" },
+  ]);
+});
+
+test("a queued void notes the ticket as waiting; a link names its conversation", async () => {
+  const { v, notes } = views({ invoices: [OPEN], approvalOn: true });
+  const link = "https://app.eu.intercom.com/a/inbox/abc123/inbox/conversation/215477000000001?view=List";
+  const res = await v.action(ACTOR, "void_invoice", { customerId: "cus_A1", invoiceId: "in_open", reason: "Duplicate", intercomRef: link });
+  assert.deepEqual(res, { ok: true, queued: true, text: "Sent for approval." });
+  assert.equal(notes[0].conversationId, "215477000000001");
+  assert.match(notes[0].body, /^\*\*Invoice void requested\*\* by Mara from \/support, waiting for admin approval: /);
+});
+
+test("a void with a ticket number the bot does not know still runs and says no note was written", async () => {
+  const { v, calls, notes } = views({ invoices: [OPEN] });
+  const res = await v.action(ACTOR, "void_invoice", { customerId: "cus_A1", invoiceId: "in_open", reason: "Duplicate", intercomRef: "999" });
+  assert.equal(res.ok, true);
+  assert.equal(res.text, "Invoice 7C1F-0012 voided. No Intercom note: ticket 999 is not one the bot knows. Use its link next time.");
+  assert.equal(calls.length, 1);
+  assert.equal(notes.length, 0);
+  const failed = await views({ invoices: [OPEN], noteFails: true }).v.action(ACTOR, "void_invoice", { customerId: "cus_A1", invoiceId: "in_open", ...VOID_WHY });
+  assert.equal(failed.text, "Invoice 7C1F-0012 voided. The Intercom note failed.");
+});
+
+test("a void is refused before Stripe without a reason or ticket, for a stranger's or a paid invoice", async () => {
+  const { v, calls, notes } = views({ invoices: [PAID, OPEN] });
+  const base = { customerId: "cus_A1", invoiceId: "in_open" };
+  assert.deepEqual((await v.action(ACTOR, "void_invoice", { ...base, intercomRef: "123" })).fieldErrors, { reason: "Required." });
+  assert.deepEqual(Object.keys((await v.action(ACTOR, "void_invoice", { ...base, reason: "Duplicate" })).fieldErrors ?? {}), ["intercomRef"]);
+  assert.deepEqual(Object.keys((await v.action(ACTOR, "void_invoice", { ...base, reason: "Duplicate", intercomRef: "https://evil.example/conversation/1" })).fieldErrors ?? {}), ["intercomRef"]);
+  assert.equal((await v.action(ACTOR, "void_invoice", { ...base, invoiceId: "in_other", ...VOID_WHY })).error, "That invoice does not belong to this customer.");
+  assert.equal((await v.action(ACTOR, "void_invoice", { ...base, invoiceId: "in_1", ...VOID_WHY })).error, "Only open or uncollectible invoices can be voided.");
+  assert.equal((await v.action(ACTOR, "void_invoice", { ...base, invoiceId: "ch_1", ...VOID_WHY })).error, "Bad request.");
+  assert.equal(calls.length, 0);
+  assert.equal(notes.length, 0);
+});
+
+test("a ticket is a number or an Intercom inbox link", () => {
+  assert.deepEqual(parseTicketRef(" #146041426 "), { kind: "number", number: "146041426", text: "146041426" });
+  assert.deepEqual(parseTicketRef("https://app.intercom.com/a/inbox/ws1/inbox/shared/all/conversation/215477272382280#part_id=1"), {
+    kind: "link",
+    conversationId: "215477272382280",
+    text: "https://app.intercom.com/a/inbox/ws1/inbox/shared/all/conversation/215477272382280",
+  });
+  assert.equal(parseTicketRef("http://app.intercom.com/a/inbox/ws1/inbox/conversation/1"), null);
+  assert.equal(parseTicketRef("https://app.intercom.com.evil.example/a/inbox/ws1/inbox/conversation/1"), null);
+  assert.equal(parseTicketRef("ticket 12"), null);
+  assert.equal(parseTicketRef(""), null);
+});
+
+test("invoice.void writes the reason and ticket to the invoice before voiding, and takes them off if the void fails", async () => {
+  const def = actionByKey("invoice.void")!;
+  const parsed = def.parseParams({ invoiceId: "in_open", op: "void", reason: "Duplicate", intercomRef: "123", extra: 1 });
+  assert.deepEqual(parsed, { ok: true, params: { invoiceId: "in_open", op: "void", reason: "Duplicate", intercomRef: "123" } });
+  assert.deepEqual(def.parseParams({ invoiceId: "in_open", op: "uncollectible", reason: "x" }), { ok: true, params: { invoiceId: "in_open", op: "uncollectible" } });
+  if (!parsed.ok) return;
+  const run = async (voidFails: boolean) => {
+    const ops: unknown[] = [];
+    const ctx = {
+      idemScope: "s1",
+      conversationId: null,
+      stripe: {
+        setInvoiceMetadata: async (id: string, m: Record<string, string>) => void ops.push(["meta", id, m]),
+        voidInvoice: async (id: string) => {
+          ops.push(["void", id]);
+          if (voidFails) throw new Error("Stripe said no");
+          return { id, amount_due: 4900, amount_paid: 0, currency: "usd" };
+        },
+      },
+    } as unknown as ActionExecCtx;
+    const res = await def.execute(ctx, parsed.params).catch((e: Error) => ({ ok: false, error: e.message }));
+    return { res, ops };
+  };
+  const ok = await run(false);
+  assert.equal(ok.res.ok, true);
+  assert.deepEqual(ok.ops, [["meta", "in_open", { void_reason: "Duplicate", void_ticket: "123" }], ["void", "in_open"]]);
+  const bad = await run(true);
+  assert.equal(bad.res.ok, false);
+  assert.deepEqual(bad.ops.at(-1), ["meta", "in_open", { void_reason: "", void_ticket: "" }]);
 });

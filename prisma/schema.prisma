@@ -1754,7 +1754,7 @@ model SupportLookup {
 }
 
 // What each support teammate did from /support: refunds, cancellations,
-// detail changes, suppression removals. A queued row (approval on) points at
+// detail changes, suppression removals, invoice voids. A queued row (approval on) points at
 // its billing_approvals row and is settled from it once an admin closes it.
 // Read on the teammate's My activity page and in the web /config hub.
 model SupportAction {
@@ -1763,7 +1763,7 @@ model SupportAction {
   actorName     String
   customerId    String
   customerName  String?
-  kind          String // refund | cancel | uncancel | details | unsuppress
+  kind          String // refund | cancel | uncancel | details | unsuppress | void
   summary       String // "Refund $49.00, Visa 4242": imperative, shown per row
   status        String // done | failed | queued | rejected | refused | expired | withdrawn
   outcome       String? // error, reviewer note or refusal

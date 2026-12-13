@@ -23,6 +23,7 @@ import { verifySchema } from "./db/verifySchema";
 import { HowToCategory, BugsCategory, BillingCategory } from "./categories";
 import { IntercomClient } from "./intercom/IntercomClient";
 import { IntercomStore } from "./intercom/IntercomStore";
+import { renderDiscordMarkdownToHtml } from "./intercom/renderDiscordMarkdown";
 import { IntercomSyncService } from "./intercom/IntercomSyncService";
 import { IntercomEventExecutor, escapeHtmlText } from "./intercom/IntercomEventExecutor";
 import { IntercomWebhookHandler } from "./intercom/IntercomWebhookHandler";
@@ -819,6 +820,18 @@ async function main() {
       settings: settingsStore,
       email: emailDelivery,
       money: stripeClient,
+      intercom: {
+        conversationForTicketNumber: (number) => queueData.conversationForTicketNumber(number),
+        // A bridged conversation's note goes through the echo ledger, so the
+        // bridge does not relay it back into the Discord thread.
+        note: async (conversationId, body) => {
+          const link = await intercomStore.getLinkByConversationId(conversationId);
+          if (link) return intercomExecutor.postPanelNote(link.ticketThreadId, conversationId, body);
+          await intercomExecutor.withAuthor((adminId) =>
+            intercomClient.replyAsAdmin(conversationId, { adminId, body: renderDiscordMarkdownToHtml(body), note: true })
+          );
+        },
+      },
     })
   );
   bot.bindSupport({ panel: supportPanel, discord: supportDiscord });

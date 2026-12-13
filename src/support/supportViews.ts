@@ -25,6 +25,7 @@ import type { ChargeLookupOutcome, CustomerSnapshot, LookupHit, PlanSummary, Sup
 import { liveSubs, planOf } from "./SupportData";
 import { ACTIVITY_GROUPS, type LookupVia, type SupportActionKind, type SupportActionLog, type SupportLookupLog } from "./SupportStores";
 import type { StripBlock, SupportActionResult, SupportBlock, SupportPageView, SupportViewRequest } from "./contract";
+import { parseTicketRef, type TicketRef } from "./ticketRef";
 
 const viewLog = log.child("support:views");
 
@@ -33,12 +34,14 @@ const LOOKUP_CACHE_MS = 60_000;
 const CUSTOMER_ID_RE = /^cus_[A-Za-z0-9]{1,64}$/;
 const CHARGE_ID_RE = /^(ch|py)_[A-Za-z0-9]{1,64}$/;
 const SUB_ID_RE = /^sub_[A-Za-z0-9]{1,64}$/;
+const INVOICE_ID_RE = /^in_[A-Za-z0-9]{1,64}$/;
 
 // Registry actions support runs. A support refund is always a partial refund
 // in the registry (a full one is the whole remainder): the full-refund action
 // goes through the Discord refund core, which always cancels.
 const REFUND_KEY = "charge.refund_partial";
 const CANCEL_KEY = "subscription.cancel";
+const VOID_KEY = "invoice.void";
 
 type LookupBy = "" | "customer" | "postiz" | "card" | "reference";
 const LOOKUP_BY: LookupBy[] = ["customer", "postiz", "card", "reference"];
@@ -62,7 +65,14 @@ export interface SupportViewsDeps {
   // Resend suppression status and removal; absent or off hides it.
   email?: EmailDeliverabilityService | null;
   money: AmountFormatter;
+  // Internal notes on the Intercom ticket a void names; absent writes none.
+  intercom?: SupportIntercom | null;
   now?: () => number;
+}
+
+export interface SupportIntercom {
+  conversationForTicketNumber(number: string): string | null;
+  note(conversationId: string, body: string): Promise<void>;
 }
 
 interface Why {
@@ -309,10 +319,11 @@ export class SupportViews {
     const details = detailsOf(snap.customer, snap.taxIds);
     const plan = planOf(snap.subs);
     const live = liveSubs(snap.subs);
-    const [pending, refundRequests, cancelRequests, delivery] = await Promise.all([
+    const [pending, refundRequests, cancelRequests, voidRequests, delivery] = await Promise.all([
       this.deps.approvals.findActionableFor(CUSTOMER_UPDATE_DETAILS, id),
       this.deps.approvals.listActionableFor(REFUND_KEY, id).catch(() => [] as BillingApproval[]),
       this.deps.approvals.listActionableFor(CANCEL_KEY, id).catch(() => [] as BillingApproval[]),
+      this.deps.approvals.listActionableFor(VOID_KEY, id).catch(() => [] as BillingApproval[]),
       this.deliveryFor(snap),
     ]);
     const blocks: SupportBlock[] = [];
@@ -391,7 +402,10 @@ export class SupportViews {
         : null;
       blocks.push(this.chargesTable(snap, req.cursor, refundCtx));
     } else {
-      blocks.push(this.invoicesTable(snap, req.cursor));
+      const voidCtx = this.allowed(VOID_KEY, who)
+        ? { customerId: id, queue, waiting: new Set(voidRequests.map((a) => invoiceIdOf(a)).filter((c): c is string => !!c)) }
+        : null;
+      blocks.push(this.invoicesTable(snap, req.cursor, voidCtx));
     }
 
     return this.page(actor, "lookup", title, crumbs, blocks);
@@ -488,7 +502,7 @@ export class SupportViews {
     return svc.statusFor(knownEmails(snap)).catch(() => []);
   }
 
-  private invoicesTable(snap: CustomerSnapshot, cursor: string | null): TableBlock {
+  private invoicesTable(snap: CustomerSnapshot, cursor: string | null, voids: { customerId: string; queue: boolean; waiting: Set<string> } | null): TableBlock {
     const offset = offsetOf(cursor);
     const rows = snap.invoices.slice(offset, offset + PAGE_SIZE);
     const total = snap.invoices.length;
@@ -506,6 +520,7 @@ export class SupportViews {
         const actions: ActionButton[] = [];
         if (inv.hosted_invoice_url) actions.push({ key: "copy_link", label: "Copy link", copyText: inv.hosted_invoice_url });
         if (inv.invoice_pdf) actions.push({ key: "pdf", label: "PDF", href: inv.invoice_pdf });
+        if (voids && (inv.status === "open" || inv.status === "uncollectible")) actions.push(this.voidButton(inv, voids));
         return {
           id: inv.id,
           cells: [
@@ -586,6 +601,21 @@ export class SupportViews {
     };
   }
 
+  private voidButton(inv: Stripe.Invoice, ctx: { customerId: string; queue: boolean; waiting: Set<string> }): ActionButton {
+    const button: ActionButton = { key: "void_invoice", label: "Void" };
+    if (ctx.waiting.has(inv.id)) return { ...button, disabledReason: "A void for this invoice is waiting for approval." };
+    return {
+      ...button,
+      params: { customerId: ctx.customerId, invoiceId: inv.id },
+      inputs: [
+        { type: "text", key: "reason", label: "Reason", multiline: true, rows: 3, maxLength: 500 },
+        { type: "text", key: "intercomRef", label: "Intercom ticket number or link", maxLength: 300 },
+      ],
+      submitLabel: ctx.queue ? "Send for approval" : "Void invoice",
+      summary: `${inv.number ?? inv.id}, ${this.deps.money.formatAmount(inv.amount_due ?? 0, inv.currency)} due, ${shortDate(inv.created)}`,
+    };
+  }
+
   // ---- My activity ----
 
   private async activityBlocks(actor: SupportActor, req: SupportViewRequest): Promise<SupportBlock[]> {
@@ -654,7 +684,9 @@ export class SupportViews {
             ? () => this.cancel(actor, customerId, params, key === "keep_sub")
             : key === "unsuppress"
               ? () => this.unsuppress(actor, customerId, params)
-              : null;
+              : key === "void_invoice"
+                ? () => this.voidInvoice(actor, customerId, params)
+                : null;
     if (!run) return { ok: false, error: "Unknown action." };
     if (this.busy.has(customerId)) return { ok: false, error: "Another action for this customer is running." };
     this.busy.add(customerId);
@@ -783,6 +815,49 @@ export class SupportViews {
       : this.settleOutcome(actor, { customerId, customerName, kind: "cancel", summary: "Cancel at period end", ...why }, outcome, "Cancellations", "The subscription ends at the end of the period.");
   }
 
+  private async voidInvoice(actor: SupportActor, customerId: string, params: Record<string, unknown>): Promise<SupportActionResult> {
+    const invoiceId = typeof params.invoiceId === "string" && INVOICE_ID_RE.test(params.invoiceId) ? params.invoiceId : null;
+    if (!invoiceId) return { ok: false, error: "Bad request." };
+    const reason = typeof params.reason === "string" ? params.reason.trim() : "";
+    if (reason.length < 3 || reason.length > 500) return { ok: false, error: "Say why this invoice is voided.", fieldErrors: { reason: "Required." } };
+    const ticket = parseTicketRef(params.intercomRef);
+    if (!ticket) return { ok: false, error: "Enter the Intercom ticket number or link.", fieldErrors: { intercomRef: "A ticket number or an Intercom link." } };
+    const invoice = await this.deps.data.invoice(invoiceId);
+    const owner = typeof invoice?.customer === "string" ? invoice.customer : invoice?.customer?.id ?? null;
+    if (!invoice || owner !== customerId) return { ok: false, error: "That invoice does not belong to this customer." };
+    if (invoice.status !== "open" && invoice.status !== "uncollectible") return { ok: false, error: "Only open or uncollectible invoices can be voided." };
+    if (this.deps.settings.supportDashApproval()) {
+      const open = await this.deps.approvals.listActionableFor(VOID_KEY, customerId);
+      if (open.some((a) => invoiceIdOf(a) === invoiceId)) return { ok: false, error: "A void for this invoice is already waiting for approval." };
+    }
+
+    const snap = await this.deps.data.customer(customerId);
+    const customerName = snap?.customer.name ?? snap?.customer.email ?? null;
+    const label = `${invoice.number ?? invoiceId}, ${this.deps.money.formatAmount(invoice.amount_due ?? 0, invoice.currency)}`;
+    const why: Why = { reason, intercomRef: ticket.text };
+    const outcome = await this.deps.actions.requestScoped(bindingFor(customerId), actorOf(actor), VOID_KEY, { invoiceId, op: "void", reason, intercomRef: ticket.text }, why);
+    const result = await this.settleOutcome(actor, { customerId, customerName, kind: "void", summary: `Void invoice ${label}`, ...why }, outcome, "Invoice voids", `Invoice ${invoice.number ?? invoiceId} voided.`);
+    if (!result.ok) return result;
+    const head = result.queued ? `**Invoice void requested** by ${actor.name} from /support, waiting for admin approval` : `**Invoice voided** by ${actor.name} from /support`;
+    const missed = await this.noteTicket(ticket, `${head}: ${label}\nReason: ${reason}`);
+    return missed ? { ...result, text: `${result.text} ${missed}` } : result;
+  }
+
+  // The internal note on the named ticket. Returns why none was written.
+  private async noteTicket(ticket: TicketRef, body: string): Promise<string | null> {
+    const ic = this.deps.intercom;
+    if (!ic) return "No Intercom note: Intercom is not set up.";
+    const conversationId = ticket.kind === "link" ? ticket.conversationId : ic.conversationForTicketNumber(ticket.number);
+    if (!conversationId) return `No Intercom note: ticket ${ticket.text} is not one the bot knows. Use its link next time.`;
+    try {
+      await ic.note(conversationId, body);
+      return null;
+    } catch (e) {
+      viewLog.warn("void note failed", { "error.message": e instanceof Error ? e.message : String(e), "intercom.conversation_id": conversationId });
+      return "The Intercom note failed.";
+    }
+  }
+
   private async unsuppress(actor: SupportActor, customerId: string, params: Record<string, unknown>): Promise<SupportActionResult> {
     const svc = this.deps.email;
     if (!svc?.enabled()) return { ok: false, error: "Resend is not set up." };
@@ -899,6 +974,11 @@ function chargeIdOf(a: BillingApproval): string | null {
   return typeof p?.chargeId === "string" ? p.chargeId : null;
 }
 
+function invoiceIdOf(a: BillingApproval): string | null {
+  const p = paramsOf(a);
+  return typeof p?.invoiceId === "string" && p.op === "void" ? p.invoiceId : null;
+}
+
 function planCell(plan: PlanSummary | null): Cell {
   return plan ? ({ t: "badge", b: { kind: plan.badge.kind, text: plan.ended ? plan.badge.text : plan.label } } as Cell) : text("None");
 }
@@ -943,7 +1023,7 @@ export function declineReason(ch: Stripe.Charge): string | null {
   return ch.failure_message ? ch.failure_message.slice(0, 120) : null;
 }
 
-const PAST: Record<string, string> = { Refund: "Refunded", Cancel: "Cancelled", Change: "Changed", Remove: "Removed", Undo: "Undid" };
+const PAST: Record<string, string> = { Refund: "Refunded", Cancel: "Cancelled", Change: "Changed", Remove: "Removed", Undo: "Undid", Void: "Voided" };
 
 export function pastTense(summary: string): string {
   const space = summary.indexOf(" ");
