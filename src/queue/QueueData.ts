@@ -964,6 +964,15 @@ export class QueueData {
     }
   }
 
+  // The conversation behind an Intercom ticket number, from the tickets this
+  // list has read and the ones marked resolved (a ticket shares its
+  // conversation's id). null when neither knows it.
+  conversationForTicketNumber(number: string): string | null {
+    for (const { ticket } of this.tickets.values()) if (ticket.number === number) return ticket.id;
+    for (const r of this.resolutions.values()) if (r.ticketNumber === number) return r.conversationId;
+    return null;
+  }
+
   // ---- marked resolved ----
 
   // Hides a waiting ticket for everyone. Stored first: a failed write throws
