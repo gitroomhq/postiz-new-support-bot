@@ -45,7 +45,7 @@ export function makeSupportHub(deps: {
               key: "supportDashApproval",
               label: "Needs admin approval",
               value: s.supportDashApproval(),
-              help: "On: refunds, cancellations and detail changes from /support wait in /billing → Approvals. Off: they run at once. Either way the level in /config → Billing → Intercom Actions must be approval or all.",
+              help: "On: actions from /support wait in /billing → Approvals. Off: they run at once. Either way each action's level in /intercom → Access must be approval or all.",
             },
             { type: "static", key: "supportPage", label: "Page", value: deps.pageUrl() ?? "Needs an https public URL" },
             { type: "static", key: "supportLive", label: "Signed in", value: live == null ? "Unknown" : `${live} session(s)` },

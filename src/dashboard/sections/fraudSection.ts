@@ -78,7 +78,7 @@ function actionActor(ctx: DashboardCtx): ActionActor {
 // re-checks server-side regardless.
 function registryButton(ctx: DashboardCtx, button: ActionButton): ActionButton {
   const mode = ctx.billing.actions.effectiveMode(button.key, actionActor(ctx));
-  if (mode === "denied") return { ...button, disabledReason: "Disabled by /config → Billing → Intercom Actions." };
+  if (mode === "denied") return { ...button, disabledReason: "Disabled by /intercom → Access." };
   return { ...button, mode: mode === "queue" ? "queue" : "direct" };
 }
 

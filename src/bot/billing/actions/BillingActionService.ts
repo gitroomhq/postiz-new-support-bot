@@ -55,7 +55,7 @@ export interface ActionContext {
 }
 
 // The Discord-independent brain behind every canvas/panel billing action.
-// Level model (per action, /config → Billing → Intercom Actions):
+// Level model (per action, /intercom → Access):
 //   none     → nobody may run it, admins included (ship-inert default)
 //   approval → agents queue for admin approval; admins execute directly
 //   all      → agents execute directly too
@@ -152,7 +152,7 @@ export class BillingActionService {
 
     // Level check NOW (hostile invoker: never trust the rendered UI).
     const mode = this.effectiveMode(actionKey, actor);
-    if (mode === "denied") return { kind: "denied", error: "This action is disabled (/config → Billing → Intercom Actions)." };
+    if (mode === "denied") return { kind: "denied", error: "This action is disabled (/intercom → Access)." };
 
     const ctx = await this.buildCtx(conversationId, actor, randomUUID());
     if (!ctx) return { kind: "invalid", error: "Not a Discord-bridged conversation." };
@@ -208,7 +208,7 @@ export class BillingActionService {
     if (!parsed.ok) return { kind: "invalid", error: parsed.error };
 
     const level = this.effectiveMode(actionKey, actor);
-    if (level === "denied") return { kind: "denied", error: "This action is disabled (/config → Billing → Intercom Actions)." };
+    if (level === "denied") return { kind: "denied", error: "This action is disabled (/intercom → Access)." };
     // Support teammates are never admins, so "approval" reads as queue for
     // them; the support dashboard's own switch decides instead.
     const mode = binding.origin === "support" ? (this.settingsStore.supportDashApproval() ? "queue" : "direct") : level;

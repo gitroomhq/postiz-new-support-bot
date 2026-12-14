@@ -9,7 +9,7 @@ import { SettingsStore, BillingActionLevel } from "../config/SettingsStore";
 import { BILLING_ACTIONS, actionByKey } from "./billing/actions/ActionRegistry";
 import type { IntercomAdmin } from "../intercom/types";
 
-// /config → Billing → Intercom Actions / Intercom Admins panel builders.
+// /intercom → Access / Intercom Admins panel builders.
 // Pure builders (no I/O) so DiscordBot's config router stays thin. Custom-id
 // map (all admin-gated by handleConfigButton's existing check):
 //   config_bact                     → levels list, page 0
