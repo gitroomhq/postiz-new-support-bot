@@ -155,11 +155,26 @@ ${DARK_TOKENS}
   #modalInputs > .mfield.half { grid-column:auto; }
   .mrows { display:flex; flex-direction:column; gap:8px; }
   .mrows:not(:empty) { margin-bottom:8px; }
-  .mrow { display:grid; grid-template-columns:150px minmax(0,1fr) auto; gap:8px; align-items:center; }
+  .taxrow { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:8px; align-items:center; }
+  .taxrow.single { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+  .taxtype { min-width:0; position:relative; }
+  .taxtype input { text-overflow:ellipsis; padding-right:28px; }
+  .taxtype::after { content:""; position:absolute; right:12px; top:50%; width:6px; height:6px; margin-top:-5px; pointer-events:none;
+    border:solid var(--muted); border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
+  .taxlist { position:fixed; z-index:30; overflow-y:auto; background:var(--surface); border:1px solid var(--border-strong);
+    border-radius:var(--radius-sm); box-shadow:var(--shadow-pop); padding:4px; }
+  .taxopt { display:flex; justify-content:space-between; align-items:baseline; gap:12px; padding:7px 10px; border-radius:6px;
+    font-size:14px; color:var(--heading); cursor:pointer; }
+  .taxopt.on, .taxopt:hover { background:var(--hover); }
+  .taxopt[aria-selected=true] { font-weight:600; }
+  .taxopt .taxex { color:var(--muted); font:12px ui-monospace,SFMono-Regular,Menlo,monospace; white-space:nowrap; }
+  .taxnone { padding:7px 10px; color:var(--muted); font-size:14px; }
   input.mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   @media (max-width:560px) {
-    .mrow { grid-template-columns:minmax(0,1fr) auto; }
-    .mrow select { grid-column:1 / -1; }
+    .taxrow { grid-template-columns:minmax(0,1fr) auto; }
+    .taxrow.single { grid-template-columns:minmax(0,1fr); }
+    .taxrow .taxtype { grid-column:1 / -1; }
+    .taxrow .btn { grid-row:1; grid-column:2; }
   }
 
   .overlay { position:fixed; inset:0; background:var(--bg); display:flex; align-items:center; justify-content:center;

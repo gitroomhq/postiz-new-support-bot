@@ -5,7 +5,7 @@ import type { ActionActor } from "../../bot/billing/actions/BillingActionService
 import { ActionButton, Badge, Block, Cell, TableBlock } from "../renderer/contract";
 import { DashboardCtx, DashboardSectionModule, SectionPage, str, validCursor, validId } from "./types";
 import { countryName, countryOptions, isCountryCode } from "./countries";
-import { TAX_ID_TYPES, TAX_TYPE_DETECT, detectTaxIdType, normalizeTaxIdValue, taxTypeLabel } from "../../bot/billing/taxIds";
+import { parseTaxIdRow, taxIdKey, taxTypeLabel } from "../../bot/billing/taxIds";
 import { bookmarkButton, isBookmarkedSafe, toggleBookmarkAction } from "./bookmarks";
 import { isGitroomSub, readPostizMeta } from "../../bot/billing/postizPlan";
 import type { PostizIdentityService, PostizOrgLookup, PostizOrgSummary } from "../../postiz/PostizIdentityService";
@@ -47,8 +47,6 @@ import {
 // Insights/Details/Linked accounts stacked label-over-value in the right rail.
 
 const PAGE_SIZE = 25;
-
-export { TAX_TYPE_DETECT, detectTaxIdType, normalizeTaxIdValue, taxTypeLabel };
 
 type AddressSaveInput = {
   name: string;
@@ -95,25 +93,12 @@ export function parseAddressSave(
     const r = row as Record<string, unknown>;
     const raw = str(r.value, 40).trim();
     if (!raw) continue;
-    let type = str(r.type, 20);
-    if (type === TAX_TYPE_DETECT) {
-      const detected = detectTaxIdType(raw.replace(/[\s.]/g, ""));
-      if (!detected) return { ok: false, error: `Pick a type for ${raw.slice(0, 30)}: it has no country prefix to read.` };
-      type = detected;
-    }
-    // Curated types, plus whatever type a tax ID already on this customer has
-    // (so an existing, uncurated one survives a save untouched).
-    if (!TAX_ID_TYPES.some((t) => t.value === type) && !existingTypes.has(type)) {
-      return { ok: false, error: `Pick a tax ID type for ${raw.slice(0, 30)}.` };
-    }
-    const normalized = normalizeTaxIdValue(type, raw);
-    if (!/^[A-Za-z0-9 .\-/]{2,30}$/.test(normalized)) {
-      return { ok: false, error: `${raw.slice(0, 30)}: 2-30 letters, digits, spaces, dots, dashes or slashes.` };
-    }
-    const id = `${type}:${normalized}`;
+    const parsed = parseTaxIdRow({ type: str(r.type, 20), value: raw }, value.country, existingTypes);
+    if (!parsed.ok) return parsed;
+    const id = taxIdKey(parsed.type, parsed.value);
     if (seen.has(id)) continue;
     seen.add(id);
-    value.taxIds.push({ type, value: normalized });
+    value.taxIds.push({ type: parsed.type, value: parsed.value });
   }
   return { ok: true, value };
 }
@@ -441,11 +426,10 @@ async function customerAction(
         changed.push(empty ? "address cleared" : "address");
       }
 
-      const key = (type: string, value: string) => `${type}:${normalizeTaxIdValue(type, value)}`;
-      const wanted = new Set(next.taxIds.map((t) => key(t.type, t.value)));
-      const have = new Set(currentTax.map((t) => key(t.type, t.value)));
-      const toAdd = next.taxIds.filter((t) => !have.has(key(t.type, t.value)));
-      const toRemove = currentTax.filter((t) => !wanted.has(key(t.type, t.value)));
+      const wanted = new Set(next.taxIds.map((t) => taxIdKey(t.type, t.value)));
+      const have = new Set(currentTax.map((t) => taxIdKey(t.type, t.value)));
+      const toAdd = next.taxIds.filter((t) => !have.has(taxIdKey(t.type, t.value)));
+      const toRemove = currentTax.filter((t) => !wanted.has(taxIdKey(t.type, t.value)));
 
       if (changed.length === 0 && toAdd.length === 0 && toRemove.length === 0) return { ok: true, text: "Nothing changed." };
 
@@ -1060,15 +1044,6 @@ async function detail(
   // their documents. Shipping is deliberately absent: Postiz ships nothing,
   // and a shipping address already in Stripe is left as it is.
   const addr = customer.address;
-  // A tax ID already on the customer keeps its type even when it is not one
-  // of the curated ones, or its row would reopen on "Detect" and fail.
-  const taxOptions = (existing: string[]) => {
-    const opts = [{ value: TAX_TYPE_DETECT, label: "Detect from number" }, ...TAX_ID_TYPES];
-    for (const type of existing) {
-      if (!opts.some((o) => o.value === type)) opts.push({ value: type, label: taxTypeLabel(type) });
-    }
-    return opts;
-  };
   tabs.details.push({
     type: "kv",
     title: "Address",
@@ -1108,15 +1083,11 @@ async function detail(
             half: true,
           },
           {
-            type: "rows",
+            type: "taxids",
             key: "taxIds",
             label: "VAT or tax IDs",
+            countryKey: "country",
             max: MAX_TAX_IDS,
-            addLabel: "Add tax ID",
-            columns: [
-              { key: "type", label: "Type", kind: "select", options: taxOptions(taxIds.map((t) => t.type)) },
-              { key: "value", label: "Number", kind: "text", placeholder: "HU32072121", maxLength: 40, mono: true },
-            ],
             value: taxIds.slice(0, MAX_TAX_IDS).map((t) => ({ type: t.type, value: t.value })),
           },
           { type: "text", key: "email", label: "Billing email", value: customer.email ?? "", maxLength: 512 },

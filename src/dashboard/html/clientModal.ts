@@ -101,37 +101,6 @@ D.dispatchAction = function (body, onErr) {
   });
 };
 
-// One line of a "rows" input: a control per column plus its remove button.
-D.modalRow = function (inp, list, addBtn, values) {
-  var row = D.el("div", "mrow");
-  (inp.columns || []).forEach(function (col) {
-    var c;
-    if (col.kind === "select") {
-      c = document.createElement("select");
-      (col.options || []).forEach(function (o) { c.appendChild(new Option(o.label, o.value)); });
-      if (values && values[col.key] != null) c.value = values[col.key];
-    } else {
-      c = document.createElement("input"); c.type = "text"; c.autocomplete = "off";
-      if (col.placeholder) c.placeholder = col.placeholder;
-      if (col.maxLength) c.maxLength = col.maxLength;
-      if (values && values[col.key] != null) c.value = values[col.key];
-    }
-    if (col.mono) c.classList.add("mono");
-    c.setAttribute("aria-label", col.label);
-    c.setAttribute("data-col", col.key);
-    row.appendChild(c);
-  });
-  var rm = document.createElement("button");
-  rm.type = "button"; rm.className = "btn sm"; rm.textContent = "Remove";
-  rm.addEventListener("click", function () {
-    row.remove();
-    addBtn.hidden = list.children.length >= inp.max;
-  });
-  row.appendChild(rm);
-  list.appendChild(row);
-  addBtn.hidden = list.children.length >= inp.max;
-};
-
 D.openModal = function (a) {
   D.modalState = { action: a };
   D.q("modalTitle").textContent = a.label;
@@ -150,17 +119,7 @@ D.openModal = function (a) {
       return;
     }
     var l = document.createElement("label"); l.textContent = inp.label; l.htmlFor = "mi_" + inp.key; inputsEl.appendChild(l);
-    if (inp.type === "rows") {
-      var list = D.el("div", "mrows"); list.id = "mi_" + inp.key;
-      var addBtn = document.createElement("button");
-      addBtn.type = "button"; addBtn.className = "btn sm"; addBtn.textContent = inp.addLabel || "Add";
-      addBtn.addEventListener("click", function () { D.modalRow(inp, list, addBtn, null); });
-      inputsEl.appendChild(list);
-      inputsEl.appendChild(addBtn);
-      (inp.value || []).forEach(function (v) { D.modalRow(inp, list, addBtn, v); });
-      addBtn.hidden = list.children.length >= inp.max;
-      return;
-    }
+    if (inp.type === "taxids") { l.htmlFor = ""; D.renderTaxIds(inp, inputsEl); return; }
     if (inp.type === "file") {
       // The bytes are read on Run, not on pick: a modal the operator cancels
       // must not have base64 of their file sitting in the action body.
@@ -243,15 +202,7 @@ D.bindModal = function () {
       var c = D.q("mi_" + inp.key);
       if (!c) return;
       if (inp.type === "toggle") params[inp.key] = c.checked;
-      else if (inp.type === "rows") {
-        params[inp.key] = Array.prototype.map.call(c.children, function (row) {
-          var rec = {};
-          Array.prototype.forEach.call(row.querySelectorAll("[data-col]"), function (ctl) {
-            rec[ctl.getAttribute("data-col")] = ctl.value;
-          });
-          return rec;
-        });
-      }
+      else if (inp.type === "taxids") params[inp.key] = D.readTaxIds(c);
       else if (inp.type === "number") params[inp.key] = c.value === "" ? null : Number(c.value);
       else if (inp.type === "choice") {
         var pressed = c.querySelector("button.on");

@@ -73,26 +73,10 @@ export type InputField =
   // One of a few options as a segmented control (posted as the option's value).
   | { type: "choice"; key: string; label: string; options: Opt[]; value?: string }
   | { type: "select"; key: string; label: string; options: Opt[]; value?: string; half?: boolean }
-  // An editable list of small records (a customer's tax IDs): one line of
-  // controls per record, a remove button on each and an add button below,
-  // up to `max`. Posted as an array of { <column key>: string } objects.
-  | {
-      type: "rows";
-      key: string;
-      label: string;
-      columns: Array<{
-        key: string;
-        label: string;
-        kind: "text" | "select";
-        options?: Opt[];
-        placeholder?: string;
-        maxLength?: number;
-        mono?: boolean;
-      }>;
-      value?: Array<Record<string, string>>;
-      max: number;
-      addLabel: string;
-    }
+  // Tax IDs, the number and its type on one line each; the type follows the
+  // number and the dialog's `countryKey` field. `max` 1 is a single line with
+  // nothing to add or remove. Posted as an array of { type, value }.
+  | { type: "taxids"; key: string; label: string; countryKey: string; max: number; value?: Array<{ type: string; value: string }> }
   | { type: "toggle"; key: string; label: string; value?: boolean }
   // A file the browser reads and sends inline. The action receives three keys
   // derived from this one: `<key>B64`, `<key>Name` and `<key>Type`. Bounds are

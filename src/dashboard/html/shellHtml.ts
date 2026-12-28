@@ -3,6 +3,7 @@ import { dashboardCss } from "./styles";
 import { clientCore } from "./clientCore";
 import { clientBlocks } from "./clientBlocks";
 import { clientModal } from "./clientModal";
+import { clientTaxId } from "./clientTaxId";
 import { clientPalette } from "./clientPalette";
 import { clientPeek } from "./clientPeek";
 import { clientCharts } from "./clientCharts";
@@ -164,6 +165,7 @@ ${dashboardCss()}
 ${clientCore}
 ${clientBlocks}
 ${clientModal}
+${clientTaxId}
 ${clientPalette}
 ${clientPeek}
 ${clientCharts}

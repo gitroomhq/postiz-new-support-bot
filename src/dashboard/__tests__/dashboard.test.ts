@@ -8,7 +8,8 @@ import { Dashboard } from "../Dashboard";
 import { DashboardActionGateway } from "../DashboardActions";
 import { DashboardCtx, DashboardSectionModule } from "../sections/types";
 import { chargeBadge, estimateMrr, formatPerCurrency, refForId, sentence } from "../sections/cells";
-import { detectTaxIdType, makeCustomersSection } from "../sections/customersSection";
+import { detectTaxIdType, normalizeTaxIdValue } from "../../bot/billing/taxIds";
+import { makeCustomersSection } from "../sections/customersSection";
 import { makePaymentsSection, buildGuardrailPanel } from "../sections/paymentsSection";
 import { makeHomeSection } from "../sections/homeSection";
 import { makeMoneyOutSection } from "../sections/moneyOutSection";
@@ -41,6 +42,7 @@ import { renderDashboardShell } from "../html/shellHtml";
 import { clientCore } from "../html/clientCore";
 import { clientBlocks } from "../html/clientBlocks";
 import { clientModal } from "../html/clientModal";
+import { clientTaxId } from "../html/clientTaxId";
 import { clientPalette } from "../html/clientPalette";
 import { clientPeek } from "../html/clientPeek";
 import { clientCharts } from "../html/clientCharts";
@@ -3500,7 +3502,7 @@ test("bookmarks board: rows deep-link by object type and Remove toggles off", as
 });
 
 test("client JS modules parse and the shell embeds them nonced", () => {
-  const combined = `${clientCore}\n${clientBlocks}\n${clientModal}\n${clientPalette}\n${clientPeek}\n${clientCharts}\n${clientEvidence}\n${clientLogin}\nD.defaultPage="home";\n${clientApp}`;
+  const combined = `${clientCore}\n${clientBlocks}\n${clientModal}\n${clientTaxId}\n${clientPalette}\n${clientPeek}\n${clientCharts}\n${clientEvidence}\n${clientLogin}\nD.defaultPage="home";\n${clientApp}`;
   assert.doesNotThrow(() => new Function(combined));
 
   const html = renderDashboardShell({ nonce: "test-nonce-123" });
@@ -5212,7 +5214,7 @@ test("customer 360: Address card (name, address, tax IDs, email), balance histor
   const address = card("Address")!;
   const detailsTab = page.blocks.filter((b) => b.type === "kv");
   assert.ok(detailsTab.indexOf(address) < detailsTab.indexOf(card("Details")!), "Address sits above Details");
-  assert.deepEqual(address.rows.map((r) => r.label), ["Name", "Address", "EU VAT", "ZA VAT", "Billing email"]);
+  assert.deepEqual(address.rows.map((r) => r.label), ["Name", "Address", "EU VAT", "South Africa VAT", "Billing email"]);
   assert.deepEqual(address.rows[0].cell, { t: "text", v: "Ada Lovelace", strong: true });
   assert.deepEqual(address.rows[1].cell, { t: "text", v: "Virág utca 4.\n6100 Kiskunfélegyháza\nHungary", pre: true });
   assert.deepEqual(address.rows[2].cell, { t: "text", v: "DE123456789", badge: { kind: "ok", text: "Verified" } });
@@ -5231,15 +5233,11 @@ test("customer 360: Address card (name, address, tax IDs, email), balance histor
   const countryOpts = (inputs.country as { options: Array<{ value: string; label: string }> }).options;
   assert.deepEqual(countryOpts[0], { value: "", label: "None" });
   assert.ok(countryOpts.some((o) => o.value === "HU" && o.label === "Hungary"));
-  const taxRows = inputs.taxIds as { value: Array<Record<string, string>>; columns: Array<{ options?: Array<{ value: string }> }> };
+  const taxRows = inputs.taxIds as { value: Array<Record<string, string>> };
   assert.deepEqual(taxRows.value, [
     { type: "eu_vat", value: "DE123456789" },
     { type: "za_vat", value: "4123456789" },
   ]);
-  // An uncurated type already on the customer stays selectable for its row.
-  const typeValues = taxRows.columns[0].options!.map((o) => o.value);
-  assert.equal(typeValues[0], "detect");
-  assert.ok(typeValues.includes("za_vat"));
 
   const history = page!.blocks.find((b) => b.type === "table" && (b as TableBlock).key === "balancehistory") as TableBlock;
   assert.equal(history.rows.length, 1);
@@ -5324,7 +5322,7 @@ test("customer address save: diffed write, tax ID add/remove/detect, refusals le
   assert.deepEqual(calls, []);
 
   // The FREEBEUNIQUE case: company name, Hungarian address, VAT typed with
-  // spaces and the type left on Detect. Old VAT replaced: add first, then the
+  // spaces and no type. Old VAT replaced: add first, then the
   // customer update, then the removal. No CONFIRM needed.
   const saved = await save({
     name: "FREEBEUNIQUE Kft.",
@@ -5332,7 +5330,7 @@ test("customer address save: diffed write, tax ID add/remove/detect, refusals le
     postal: "6100",
     city: "Kiskunfélegyháza",
     country: "hu",
-    taxIds: [{ type: "detect", value: "HU 3207 2121" }],
+    taxIds: [{ type: "", value: "HU 3207 2121" }],
   });
   assert.equal(saved.ok, true, saved.error);
   assert.deepEqual(calls, ["add eu_vat HU32072121", "update", "remove txi_old"]);
@@ -5361,7 +5359,7 @@ test("customer address save: diffed write, tax ID add/remove/detect, refusals le
     [{ country: "" }, /Pick a country/],
     [{ country: "ZZ" }, /country from the list/],
     [{ email: "not-an-email" }, /billing email/],
-    [{ taxIds: [{ type: "detect", value: "12-3456789" }] }, /Pick a type for 12-3456789/],
+    [{ taxIds: [{ type: "", value: "12-34567" }] }, /Pick a type for 12-34567/],
     [{ taxIds: [{ type: "xx_evil", value: "DE123456789" }] }, /Pick a tax ID type/],
     [{ taxIds: [{ type: "eu_vat", value: "DE<script>" }] }, /2-30 letters/],
     [{ taxIds: Array.from({ length: 11 }, (_, i) => ({ type: "eu_vat", value: `DE10000000${i}` })) }, /At most 10/],
@@ -5381,9 +5379,9 @@ test("customer address save: diffed write, tax ID add/remove/detect, refusals le
   assert.match(rejected.error ?? "", /EU VAT DE999: Invalid value for eu_vat/);
   assert.deepEqual(calls, []);
 
-  // An uncurated type already on the customer is kept as it is.
-  state.tax = [{ id: "txi_za", type: "za_vat", value: "4123456789" }];
-  const kept = await save({ taxIds: [{ type: "za_vat", value: "4123456789" }] });
+  // A type the list does not know, already on the customer, is kept as it is.
+  state.tax = [{ id: "txi_fr", type: "fr_siren", value: "123456789" }];
+  const kept = await save({ taxIds: [{ type: "fr_siren", value: "123456789" }] });
   assert.equal(kept.text, "Nothing changed.");
 
   // The old one-line address and tax ID actions are gone.
@@ -5393,7 +5391,7 @@ test("customer address save: diffed write, tax ID add/remove/detect, refusals le
   }
 });
 
-test("detectTaxIdType reads the country prefix and nothing else", () => {
+test("a tax ID's type comes from its prefix and the billing country", () => {
   assert.equal(detectTaxIdType("HU32072121"), "eu_vat");
   assert.equal(detectTaxIdType("EL123456789"), "eu_vat");
   assert.equal(detectTaxIdType("XI123456789"), "eu_vat");
@@ -5402,6 +5400,25 @@ test("detectTaxIdType reads the country prefix and nothing else", () => {
   assert.equal(detectTaxIdType("NO123456789MVA"), "no_vat");
   assert.equal(detectTaxIdType("12-3456789"), null);
   assert.equal(detectTaxIdType("US123"), null);
+  assert.equal(detectTaxIdType("0312345678", "VN"), "vn_tin");
+  assert.equal(detectTaxIdType("12-3456789", "US"), "us_ein");
+  assert.equal(detectTaxIdType("123456789 RT 0001", "CA"), "ca_gst_hst");
+  assert.equal(detectTaxIdType("HU32072121", "VN"), "eu_vat");
+  assert.equal(detectTaxIdType("123456789", "DE"), "eu_vat");
+  // A bare Polish NIP is not a claim to an EU VAT number (reverse charge).
+  assert.equal(detectTaxIdType("1234567890", "PL"), "pl_nip");
+});
+
+test("a tax ID reaches Stripe in the format it documents", () => {
+  assert.equal(normalizeTaxIdValue("eu_vat", "123 456 789", "DE"), "DE123456789");
+  assert.equal(normalizeTaxIdValue("eu_vat", "123456789", "GR"), "EL123456789");
+  assert.equal(normalizeTaxIdValue("eu_vat", "HU 3207-2121", "DE"), "HU32072121");
+  assert.equal(normalizeTaxIdValue("us_ein", "123456789"), "12-3456789");
+  assert.equal(normalizeTaxIdValue("br_cnpj", "01234456543210"), "01.234.456/5432-10");
+  assert.equal(normalizeTaxIdValue("ch_vat", "CHE123456789MWST"), "CHE-123.456.789 MWST");
+  assert.equal(normalizeTaxIdValue("no_vat", "NO123456789MVA"), "123456789MVA");
+  assert.equal(normalizeTaxIdValue("vn_tin", "0312345678"), "0312345678");
+  assert.equal(normalizeTaxIdValue("mx_rfc", "A&B010203AB9"), "A&B010203AB9");
 });
 
 // ---- subscription schedules ----
