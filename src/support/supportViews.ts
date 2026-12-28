@@ -15,6 +15,7 @@ import {
   parseDetailsInput,
   parseStoredDetails,
 } from "../bot/billing/customerDetails";
+import { taxTypeLabel } from "../bot/billing/taxIds";
 import { describeSuppression, originLabel, type DeliveryStatus, type EmailDeliverabilityService } from "../resend/EmailDeliverabilityService";
 import type { ActionButton, Badge, Cell, InputField, TableBlock } from "../dashboard/renderer/contract";
 import { amount, cardCell, chargeBadge, dateCell, idCell, invoiceBadge, isoDateCell, text, type AmountFormatter } from "../dashboard/sections/cells";
@@ -356,7 +357,7 @@ export class SupportViews {
       items: [
         { label: "Name", value: details.name || "None" },
         { label: "Address", value: addressWithCountry(details) || "None" },
-        { label: "VAT ID", value: details.vat?.value || "None", mono: !!details.vat },
+        { label: details.vat ? taxTypeLabel(details.vat.type) : "Tax ID", value: details.vat?.value || "None", mono: !!details.vat },
       ],
     });
 
@@ -462,7 +463,7 @@ export class SupportViews {
       { type: "text", key: "city", label: "City", value: d.city, maxLength: 200, half: true },
       { type: "text", key: "state", label: "State or region", value: d.state, maxLength: 200, half: true },
       { type: "select", key: "country", label: "Country", value: d.country, options: [{ value: "", label: "None" }, ...countryOptions()], half: true },
-      { type: "text", key: "vat", label: "VAT ID", value: d.vat?.value ?? "", maxLength: 40, mono: true },
+      { type: "taxids", key: "taxIds", label: "Tax ID", countryKey: "country", max: 1, value: d.vat ? [d.vat] : [] },
       ...whyInputs(),
     ];
     return {
@@ -719,7 +720,9 @@ export class SupportViews {
     if (!seen || changedFields(seen, before).length) {
       return { ok: false, error: "The billing details changed while the dialog was open. Reload the page and try again." };
     }
-    const parsed = parseDetailsInput(params, before.vat);
+    const tax = Array.isArray(params.taxIds) ? (params.taxIds[0] as { type?: unknown; value?: unknown } | null | undefined) : null;
+    if (!tax || typeof tax !== "object") return { ok: false, error: "Reload the page and try again." };
+    const parsed = parseDetailsInput({ ...params, vat: tax.value, vatType: tax.type }, before.vat);
     if (!parsed.ok) return { ok: false, error: parsed.error, ...(parsed.field ? { fieldErrors: { [parsed.field]: parsed.error } } : {}) };
     const after = parsed.value;
     const fields = changedFields(before, after);

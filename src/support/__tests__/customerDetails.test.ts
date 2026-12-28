@@ -19,18 +19,21 @@ const BEFORE: CustomerDetails = {
   vat: null,
 };
 
-test("the dialog needs a country for an address and a country prefix on a VAT ID", () => {
+test("the dialog needs a country for an address and a tax ID it can type", () => {
   const noCountry = parseDetailsInput({ ...BEFORE, country: "", vat: "" }, null);
   assert.equal(noCountry.ok, false);
-  const badVat = parseDetailsInput({ ...BEFORE, vat: "312345678" }, null);
+  const badVat = parseDetailsInput({ ...BEFORE, vat: "312345" }, null);
   assert.equal(badVat.ok, false);
   assert.equal(!badVat.ok && badVat.field, "vat");
   const ok = parseDetailsInput({ ...BEFORE, vat: "de 312.345.678" }, null);
   assert.ok(ok.ok);
   assert.deepEqual(ok.ok && ok.value.vat, { type: "eu_vat", value: "DE312345678" });
+  const vn = parseDetailsInput({ ...BEFORE, country: "VN", vat: "0312345678", vatType: "vn_tin" }, null);
+  assert.deepEqual(vn.ok && vn.value.vat, { type: "vn_tin", value: "0312345678" });
+  assert.equal(parseDetailsInput({ ...BEFORE, vat: "312345678", vatType: "xx_evil" }, null).ok, false);
 });
 
-test("an unchanged VAT ID keeps the type it already has", () => {
+test("an unchanged tax ID keeps the type it already has", () => {
   const res = parseDetailsInput({ ...BEFORE, vat: "4012345678" }, { type: "za_vat", value: "4012345678" });
   assert.ok(res.ok);
   assert.deepEqual(res.ok && res.value.vat, { type: "za_vat", value: "4012345678" });
@@ -45,12 +48,14 @@ test("changes are reported per field", () => {
 test("a stored request reads back exactly and junk does not", () => {
   const after = { ...BEFORE, vat: { type: "eu_vat", value: "DE312345678" } };
   assert.deepEqual(parseStoredDetails(JSON.parse(JSON.stringify(after))), after);
-  assert.equal(parseStoredDetails({ ...BEFORE, vat: { type: "us_ein", value: "12-3456789" } }), null, "only *_vat types");
+  const ein = { ...BEFORE, vat: { type: "us_ein", value: "12-3456789" } };
+  assert.deepEqual(parseStoredDetails(ein), ein);
+  assert.equal(parseStoredDetails({ ...BEFORE, vat: { type: "<b>", value: "12-3456789" } }), null);
   assert.equal(parseStoredDetails({ ...BEFORE, country: "XX" }), null);
   assert.equal(parseStoredDetails("nope"), null);
 });
 
-test("detailsOf reads the first VAT tax ID and ignores other types", () => {
+test("detailsOf reads the first VAT tax ID, else the first of any type", () => {
   const customer = {
     name: "Nordlicht Media GmbH",
     address: { line1: "Schillerstraße 14", line2: null, postal_code: "10625", city: "Berlin", state: null, country: "DE" },
@@ -60,6 +65,7 @@ test("detailsOf reads the first VAT tax ID and ignores other types", () => {
     { id: "txi_2", type: "eu_vat", value: "DE 312 345 678" },
   ] as unknown as Stripe.TaxId[];
   assert.deepEqual(detailsOf(customer, taxIds), { ...BEFORE, vat: { type: "eu_vat", value: "DE312345678" } });
+  assert.deepEqual(detailsOf(customer, taxIds.slice(0, 1)), { ...BEFORE, vat: { type: "us_ein", value: "12-3456789" } });
 });
 
 // ---- the registry action ----
@@ -123,7 +129,7 @@ test("approval refuses when the customer changed since the request", async () =>
   assert.equal(await def.revalidate(fresh.ctx, parsed.ok && parsed.params), null);
 });
 
-test("approval adds the new VAT ID first and removes the old one last", async () => {
+test("approval adds the new tax ID first and removes the old one last", async () => {
   const before = { ...BEFORE, vat: { type: "eu_vat", value: "DE111111111" } };
   const after = { ...BEFORE, line1: "Torstraße 109", vat: { type: "eu_vat", value: "DE312345678" } };
   const parsed = def.parseParams({ ...raw(after), before });
@@ -134,7 +140,20 @@ test("approval adds the new VAT ID first and removes the old one last", async ()
   assert.deepEqual(calls, ["add:DE312345678", "update:address", "remove:txi_old"]);
 });
 
-test("a failed update takes the new VAT ID back out", async () => {
+test("a tax ID the customer already holds is not added twice", async () => {
+  const before = { ...BEFORE, vat: { type: "eu_vat", value: "DE111111111" } };
+  const after = { ...BEFORE, vat: { type: "us_ein", value: "12-3456789" } };
+  const parsed = def.parseParams({ ...raw(after), before });
+  assert.ok(parsed.ok);
+  const { ctx, calls } = fakeCtx({
+    customer: before,
+    taxIds: [{ id: "txi_old", type: "eu_vat", value: "DE111111111" }, { id: "txi_ein", type: "us_ein", value: "123456789" }],
+  });
+  assert.equal((await def.execute(ctx, parsed.ok && parsed.params)).ok, true);
+  assert.deepEqual(calls, ["remove:txi_old"]);
+});
+
+test("a failed update takes the new tax ID back out", async () => {
   const after = { ...BEFORE, name: "New name", vat: { type: "eu_vat", value: "DE312345678" } };
   const parsed = def.parseParams(raw(after));
   assert.ok(parsed.ok);

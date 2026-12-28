@@ -793,7 +793,7 @@ async function main() {
   const runInactivityNow = runSlaNow;
 
   // Support dashboard (/support): staff look customers up, refund, cancel,
-  // change name, address and VAT ID, and take an address off Resend's
+  // change name, address and tax ID, and take an address off Resend's
   // suppression list. Billing actions run at once, or queue for an admin in
   // /billing → Approvals while the hub's approval switch is on. Signed in with
   // a code from /support in Discord, a DM code and a password. Ships on;

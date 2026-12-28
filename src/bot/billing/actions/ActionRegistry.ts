@@ -21,9 +21,10 @@ import {
   detailsOf,
   fieldList,
   parseStoredDetails,
-  primaryVat,
+  primaryTaxId,
   stripeAddress,
 } from "../customerDetails";
+import { sameTaxId, taxTypeLabel } from "../taxIds";
 
 // Single source of truth for every canvas/panel billing action: the panel UI,
 // the canvas card, the /config levels panel and the approval executor all
@@ -1849,7 +1850,7 @@ const customerBlock = defineAction<CustomerBlockParams>({
   },
 });
 
-// ---- support dashboard: name, billing address and VAT ID ----
+// ---- support dashboard: name, billing address and tax ID ----
 
 export const CUSTOMER_UPDATE_DETAILS = "customer.update_details";
 
@@ -1899,31 +1900,34 @@ const customerUpdateDetails = defineAction<CustomerUpdateDetailsParams>({
     if (drift.length) return `Changed since requested: ${fieldList(drift)}.`;
     return null;
   },
-  // The new VAT ID goes first: it is what Stripe rejects (format), and a
-  // rejection then leaves the customer as it was. The old VAT ID goes last.
+  // The new tax ID goes first: it is what Stripe rejects (format), and a
+  // rejection then leaves the customer as it was. The old one goes last.
   execute: async (ctx, p) => {
     const changed = changedFields(p.before, p.after);
     const updates: Stripe.CustomerUpdateParams = {};
     if (changed.includes("name")) updates.name = p.after.name;
     if (changed.includes("address")) updates.address = stripeAddress(p.after);
-    const oldVat = changed.includes("vat") ? primaryVat(await ctx.stripe.listTaxIds(p.customerId)) : null;
-    let addedVat: string | null = null;
-    if (changed.includes("vat") && p.after.vat) {
+    const nextTax = changed.includes("vat") ? p.after.vat : null;
+    const held = changed.includes("vat") ? await ctx.stripe.listTaxIds(p.customerId) : [];
+    const oldTax = primaryTaxId(held);
+    let addedTax: string | null = null;
+    // Already there as one of the customer's further tax IDs: nothing to add.
+    if (nextTax && !held.some((t) => sameTaxId(t, nextTax))) {
       try {
-        addedVat = (await ctx.stripe.addTaxId(p.customerId, p.after.vat.type, p.after.vat.value)).id;
+        addedTax = (await ctx.stripe.addTaxId(p.customerId, nextTax.type, nextTax.value)).id;
       } catch (e) {
-        return { ok: false, error: `Stripe rejected the VAT ID ${p.after.vat.value}: ${errText(e).slice(0, 200)}` };
+        return { ok: false, error: `Stripe rejected ${taxTypeLabel(nextTax.type)} ${nextTax.value}: ${errText(e).slice(0, 200)}` };
       }
     }
     if (Object.keys(updates).length) {
       try {
         await ctx.stripe.updateCustomer(p.customerId, updates);
       } catch (e) {
-        if (addedVat) await ctx.stripe.removeTaxId(p.customerId, addedVat).catch(() => undefined);
+        if (addedTax) await ctx.stripe.removeTaxId(p.customerId, addedTax).catch(() => undefined);
         return { ok: false, error: `Stripe refused the update: ${errText(e).slice(0, 200)}` };
       }
     }
-    if (oldVat) await ctx.stripe.removeTaxId(p.customerId, oldVat.id);
+    if (oldTax) await ctx.stripe.removeTaxId(p.customerId, oldTax.id);
     return { ok: true, text: `Billing details updated: ${fieldList(changed)}.` };
   },
 });

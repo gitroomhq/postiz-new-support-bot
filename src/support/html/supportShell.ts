@@ -3,6 +3,7 @@ import { dashboardCss } from "../../dashboard/html/styles";
 import { clientCore } from "../../dashboard/html/clientCore";
 import { clientBlocks } from "../../dashboard/html/clientBlocks";
 import { clientModal } from "../../dashboard/html/clientModal";
+import { clientTaxId } from "../../dashboard/html/clientTaxId";
 import { supportClient } from "./supportClient";
 
 // Self-contained HTML shell for the support dashboard (/support). Same
@@ -88,6 +89,7 @@ ${supportCss()}
 ${clientCore}
 ${clientBlocks}
 ${clientModal}
+${clientTaxId}
 ${supportClient}
 })();
 </script>

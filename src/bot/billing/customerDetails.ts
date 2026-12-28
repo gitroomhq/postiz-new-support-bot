@@ -1,9 +1,9 @@
 import type Stripe from "stripe";
 import { countryName, isCountryCode } from "../../dashboard/sections/countries";
-import { detectTaxIdType, isVatType, normalizeTaxIdValue } from "./taxIds";
+import { isVatType, normalizeTaxIdValue, parseTaxIdRow, sameTaxId, taxTypeLabel } from "./taxIds";
 
 // The part of a Stripe customer the support dashboard may ask to change: the
-// name, the billing address and one VAT ID. A change request stores what the
+// name, the billing address and one tax ID. A change request stores what the
 // teammate saw (`before`) next to what they asked for (`after`); approval
 // applies it only while the customer still matches `before`.
 
@@ -15,6 +15,8 @@ export interface CustomerDetails {
   city: string;
   state: string;
   country: string; // ISO alpha-2, "" for none
+  // The one tax ID, of any type. Named for the VAT ID it started as: stored
+  // requests carry the key.
   vat: { type: string; value: string } | null;
 }
 
@@ -22,15 +24,15 @@ export type DetailField = "name" | "address" | "vat";
 
 const ADDRESS_KEYS = ["line1", "line2", "postal", "city", "state", "country"] as const;
 
-// The customer's VAT ID as support sees it: the first *_vat tax ID. Other tax
-// ID types (an EIN, an ABN) are not support's to change and stay untouched.
-export function primaryVat(taxIds: Stripe.TaxId[]): Stripe.TaxId | null {
-  return taxIds.find((t) => isVatType(t.type)) ?? null;
+// The customer's tax ID as support sees it: the first *_vat one, else the first
+// of any type. Further tax IDs are not support's to change and stay untouched.
+export function primaryTaxId(taxIds: Stripe.TaxId[]): Stripe.TaxId | null {
+  return taxIds.find((t) => isVatType(t.type)) ?? taxIds[0] ?? null;
 }
 
 export function detailsOf(customer: Stripe.Customer, taxIds: Stripe.TaxId[]): CustomerDetails {
   const a = customer.address;
-  const vat = primaryVat(taxIds);
+  const vat = primaryTaxId(taxIds);
   return {
     name: (customer.name ?? "").trim(),
     line1: (a?.line1 ?? "").trim(),
@@ -47,21 +49,19 @@ export function changedFields(a: CustomerDetails, b: CustomerDetails): DetailFie
   const out: DetailField[] = [];
   if (a.name !== b.name) out.push("name");
   if (ADDRESS_KEYS.some((k) => a[k] !== b[k])) out.push("address");
-  const va = a.vat ? `${a.vat.type}:${a.vat.value}` : "";
-  const vb = b.vat ? `${b.vat.type}:${b.vat.value}` : "";
-  if (va !== vb) out.push("vat");
+  if (a.vat && b.vat ? !sameTaxId(a.vat, b.vat) : a.vat !== b.vat) out.push("vat");
   return out;
 }
 
-export const FIELD_LABEL: Record<DetailField, string> = { name: "Name", address: "Address", vat: "VAT ID" };
+export const FIELD_LABEL: Record<DetailField, string> = { name: "Name", address: "Address", vat: "Tax ID" };
 
 export function fieldList(fields: DetailField[]): string {
   return fields.map((f) => FIELD_LABEL[f]).join(", ");
 }
 
-// For a sentence: "name, address and VAT ID".
+// For a sentence: "name, address and tax ID".
 export function fieldPhrase(fields: DetailField[]): string {
-  const words = fields.map((f) => (f === "vat" ? FIELD_LABEL[f] : FIELD_LABEL[f].toLowerCase()));
+  const words = fields.map((f) => (f === "vat" ? "tax ID" : FIELD_LABEL[f].toLowerCase()));
   return words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("");
 }
 
@@ -81,7 +81,7 @@ export function addressLines(d: CustomerDetails): string {
 export function fieldValue(d: CustomerDetails, f: DetailField): string {
   if (f === "name") return d.name || "None";
   if (f === "address") return addressText(d) || "None";
-  return d.vat?.value || "None";
+  return d.vat ? `${d.vat.value} (${taxTypeLabel(d.vat.type)})` : "None";
 }
 
 function cleanStr(v: unknown, max: number): string | null {
@@ -92,11 +92,11 @@ function cleanStr(v: unknown, max: number): string | null {
 
 // Read the dialog's fields (or a stored request) into CustomerDetails. Every
 // field is prefilled in the dialog, so a blank field means "clear it".
-// `knownVat` keeps the type of a VAT ID already on the customer when the
-// number is unchanged, so an uncurated type (za_vat) survives a save.
+// `vat` is the number and `vatType` its type, worked out when empty. `known` is
+// the tax ID already on the customer: unchanged, it stays exactly as it is.
 export function parseDetailsInput(
   raw: Record<string, unknown>,
-  knownVat: { type: string; value: string } | null
+  known: { type: string; value: string } | null
 ): { ok: true; value: CustomerDetails } | { ok: false; error: string; field?: string } {
   const name = cleanStr(raw.name, 256);
   const line1 = cleanStr(raw.line1, 200);
@@ -106,7 +106,8 @@ export function parseDetailsInput(
   const state = cleanStr(raw.state, 200);
   const countryRaw = cleanStr(raw.country, 2);
   const vatRaw = cleanStr(raw.vat, 40);
-  if (name == null || line1 == null || line2 == null || postal == null || city == null || state == null || countryRaw == null || vatRaw == null) {
+  const vatType = cleanStr(raw.vatType, 20);
+  if (name == null || line1 == null || line2 == null || postal == null || city == null || state == null || countryRaw == null || vatRaw == null || vatType == null) {
     return { ok: false, error: "A field is too long." };
   }
   const country = countryRaw.toUpperCase();
@@ -117,13 +118,12 @@ export function parseDetailsInput(
 
   let vat: CustomerDetails["vat"] = null;
   if (vatRaw) {
-    const compact = vatRaw.replace(/[\s.]/g, "").toUpperCase();
-    const keep = knownVat && normalizeTaxIdValue(knownVat.type, knownVat.value) === compact ? knownVat.type : null;
-    const type = keep ?? detectTaxIdType(compact);
-    if (!type) return { ok: false, error: "Start the VAT ID with its country prefix (DE, FR, GB, CHE, NO and so on).", field: "vat" };
-    const value = normalizeTaxIdValue(type, compact);
-    if (!/^[A-Z0-9]{4,20}$/.test(value)) return { ok: false, error: "That VAT ID has the wrong shape.", field: "vat" };
-    vat = { type, value };
+    if (known && sameTaxId(known, { type: vatType || known.type, value: vatRaw })) vat = known;
+    else {
+      const parsed = parseTaxIdRow({ type: vatType, value: vatRaw }, country, new Set(known ? [known.type] : []));
+      if (!parsed.ok) return { ok: false, error: parsed.error, field: "vat" };
+      vat = { type: parsed.type, value: parsed.value };
+    }
   }
   return { ok: true, value: { name, line1, line2, postal, city, state, country, vat } };
 }
@@ -136,13 +136,12 @@ export function parseStoredDetails(raw: unknown): CustomerDetails | null {
   const vatObj = o.vat && typeof o.vat === "object" && !Array.isArray(o.vat) ? (o.vat as Record<string, unknown>) : null;
   if (o.vat != null && !vatObj) return null;
   const vat =
-    vatObj && typeof vatObj.type === "string" && typeof vatObj.value === "string" && isVatType(vatObj.type)
+    vatObj && typeof vatObj.type === "string" && typeof vatObj.value === "string" && /^[a-z]{2}_[a-z_]{2,17}$/.test(vatObj.type)
       ? { type: vatObj.type.slice(0, 20), value: vatObj.value.slice(0, 40) }
       : null;
   if (vatObj && !vat) return null;
-  const parsed = parseDetailsInput({ ...o, vat: vat?.value ?? "" }, vat);
+  const parsed = parseDetailsInput({ ...o, vat: vat?.value ?? "", vatType: vat?.type ?? "" }, vat);
   if (!parsed.ok) return null;
-  // The stored type wins: parseDetailsInput only re-detects when it has to.
   return { ...parsed.value, vat };
 }
 
